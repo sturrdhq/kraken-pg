@@ -1,3 +1,4 @@
+import "std/clock"
 import "std/net"
 import "std/sync"
 import Mutex from "std/sync"
@@ -20,20 +21,62 @@ enum Transport {
             Tls(s) { try s.write_all(data, timeout_ms) }
         }
     }
+
+    fn wait(&self, timeout_ms: int) fails str {
+        when self {
+            Plain(s) { try s.wait(timeout_ms) }
+            Tls(s) { try s.wait(timeout_ms) }
+        }
+    }
+}
+
+struct NegotiatedTransport {
+    io: Transport
+    is_tls: bool
+}
+
+/// Out-of-band handle that cancels a currently running query on the associated PostgreSQL backend.
+/// Safe to copy and pass to another task.
+pub struct CancelToken {
+    pub host: str
+    pub port: u16
+    pub pid: i32
+    pub secret: i32
+    pub timeout_ms: int
+
+    /// Opens a brief TCP connection to PostgreSQL and sends the 16-byte `CancelRequest` message.
+    pub fn cancel(&self) fails PgError {
+        if self.pid == 0i32 && self.secret == 0i32 {
+            fail PgError.local(str("backend did not provide cancel key data"))
+        }
+        let mut tcp = net.TcpStream.connect(&self.host, self.port, self.timeout_ms) else err {
+            fail PgError.local(f"cancel connect failed: {err}")
+        }
+        let req = encode_cancel_request(self.pid, self.secret)
+        tcp.write_all(&req, self.timeout_ms) else err {
+            fail PgError.local(f"cancel write failed: {err}")
+        }
+    }
 }
 
 /// A live PostgreSQL v3.0 client connection supporting plain TCP and `SSLRequest` TLS upgrade,
-/// SCRAM-SHA-256 / MD5 / cleartext / trust auth, parameterized queries, and transactions.
+/// SCRAM-SHA-256 / MD5 / cleartext / trust auth, prepared statements, pipelined batches,
+/// transactions with savepoints, `LISTEN`/`NOTIFY`, `COPY IN`/`COPY OUT`, and query cancellation.
 pub struct Client {
     io: Transport
     buf: [u8]
     pos: usize
+    host: str
+    port: u16
+    tls_enabled: bool
     pub timeout_ms: int
     pub server_params: [str: str]
     pub backend_pid: i32
     pub backend_secret: i32
     tx_status: u8
     is_broken: bool
+    next_stmt_id: int
+    notifications: [Notification]
 
     /// Connects using a `postgres://` or `postgresql://` URL.
     pub fn connect_url(url: &str) -> Client fails PgError {
@@ -47,23 +90,44 @@ pub struct Client {
             fail PgError.local(f"connect failed: {err}")
         }
 
-        let transport = try negotiate_ssl(tcp, cfg)
+        let neg = try negotiate_ssl(tcp, cfg)
         let mut client = Client(
-            io: transport,
+            io: neg.io,
             buf: [],
             pos: 0,
+            host: cfg.host.copy(),
+            port: cfg.port,
+            tls_enabled: neg.is_tls,
             timeout_ms: cfg.timeout_ms,
             server_params: [:],
             backend_pid: 0i32,
             backend_secret: 0i32,
             tx_status: 'I',
             is_broken: false,
+            next_stmt_id: 1,
+            notifications: [],
         )
 
         let startup = encode_startup(&cfg.user, &cfg.database, &cfg.application_name)
         try client.send_raw(&startup)
         try client.authenticate(cfg)
         return client
+    }
+
+    /// Returns `true` if this connection is encrypted via TLS.
+    pub fn is_tls(&self) -> bool {
+        return self.tls_enabled
+    }
+
+    /// Returns an out-of-band `CancelToken` that another task can call to cancel an active query.
+    pub fn cancel_token(&self) -> CancelToken {
+        return CancelToken(
+            host: self.host.copy(),
+            port: self.port,
+            pid: self.backend_pid,
+            secret: self.backend_secret,
+            timeout_ms: self.timeout_ms,
+        )
     }
 
     /// Returns `true` if this connection is currently inside an open transaction (`'T'` or `'E'`).
@@ -120,8 +184,94 @@ pub struct Client {
         return res.rows[0].copy()
     }
 
+    /// Executes a query and decodes column 0 of row 0 as an integer.
+    pub fn query_scalar_int(&mut self, sql: &str, params: &[Param]) -> int fails PgError {
+        let row = try self.query_one(sql, params)
+        let v = row.get_int(0) else {
+            fail PgError.local(str("scalar column 0 is NULL or not an integer"))
+        }
+        return v
+    }
+
+    /// Executes a query and decodes column 0 of row 0 as text.
+    pub fn query_scalar_str(&mut self, sql: &str, params: &[Param]) -> str fails PgError {
+        let row = try self.query_one(sql, params)
+        let v = row.get_str(0) else {
+            fail PgError.local(str("scalar column 0 is NULL"))
+        }
+        return v.copy()
+    }
+
+    /// Executes a query and decodes column 0 of row 0 as a boolean.
+    pub fn query_scalar_bool(&mut self, sql: &str, params: &[Param]) -> bool fails PgError {
+        let row = try self.query_one(sql, params)
+        let v = row.get_bool(0) else {
+            fail PgError.local(str("scalar column 0 is NULL or not a boolean"))
+        }
+        return v
+    }
+
+    /// Creates a named server-side prepared statement and fetches its parameter and column metadata.
+    pub fn prepare(&mut self, name: &str, sql: &str) -> Statement fails PgError {
+        let wire = encode_prepare(name, sql)
+        try self.send_raw(&wire)
+        return try self.read_prepare_result(name, sql)
+    }
+
+    /// Creates a prepared statement with an auto-generated unique name (`kr_stmt_1`, ...).
+    pub fn prepare_auto(&mut self, sql: &str) -> Statement fails PgError {
+        let id = self.next_stmt_id
+        self.next_stmt_id += 1
+        let name = f"kr_stmt_{id}"
+        return try self.prepare(&name, sql)
+    }
+
+    /// Executes a previously prepared statement with the given parameters and returns its rows.
+    pub fn query_prepared(
+        &mut self,
+        stmt: &Statement,
+        params: &[Param],
+    ) -> QueryResult fails PgError {
+        let wire = encode_execute_prepared(&stmt.name, params)
+        try self.send_raw(&wire)
+        return try self.read_query_result()
+    }
+
+    /// Executes a previously prepared statement and returns the affected row count.
+    pub fn execute_prepared(&mut self, stmt: &Statement, params: &[Param]) -> int fails PgError {
+        let res = try self.query_prepared(stmt, params)
+        return res.rows_affected
+    }
+
+    /// Deallocates a named prepared statement on the PostgreSQL backend.
+    pub fn deallocate(&mut self, stmt: &Statement) fails PgError {
+        try self.deallocate_name(&stmt.name)
+    }
+
+    /// Deallocates a prepared statement by name.
+    pub fn deallocate_name(&mut self, name: &str) fails PgError {
+        let wire = encode_close_statement(name)
+        try self.send_raw(&wire)
+        let _ = try self.read_query_result()
+    }
+
+    /// Sends all statements in `batch` in a single pipelined write and returns one `QueryResult` per item.
+    pub fn exec_batch(&mut self, batch: &Batch) -> [QueryResult] fails PgError {
+        if batch.is_empty() {
+            return []
+        }
+        let wire = encode_batch(&batch.items)
+        try self.send_raw(&wire)
+        return try self.read_batch_results(batch.len())
+    }
+
     pub fn begin(&mut self) fails PgError {
         let _ = try self.exec("BEGIN")
+    }
+
+    pub fn begin_with(&mut self, opts: &TxOptions) fails PgError {
+        let sql = opts.to_begin_sql()
+        let _ = try self.exec(&sql)
     }
 
     pub fn commit(&mut self) fails PgError {
@@ -130,6 +280,198 @@ pub struct Client {
 
     pub fn rollback(&mut self) fails PgError {
         let _ = try self.exec("ROLLBACK")
+    }
+
+    pub fn savepoint(&mut self, name: &str) fails PgError {
+        let ident = try validate_identifier(name)
+        let _ = try self.exec(&f"SAVEPOINT {ident}")
+    }
+
+    pub fn release_savepoint(&mut self, name: &str) fails PgError {
+        let ident = try validate_identifier(name)
+        let _ = try self.exec(&f"RELEASE SAVEPOINT {ident}")
+    }
+
+    pub fn rollback_to(&mut self, name: &str) fails PgError {
+        let ident = try validate_identifier(name)
+        let _ = try self.exec(&f"ROLLBACK TO SAVEPOINT {ident}")
+    }
+
+    /// Subscribes this connection to asynchronous `NOTIFY` messages on `channel`.
+    pub fn listen(&mut self, channel: &str) fails PgError {
+        let ident = try validate_identifier(channel)
+        let _ = try self.exec(&f"LISTEN {ident}")
+    }
+
+    /// Unsubscribes this connection from `channel`.
+    pub fn unlisten(&mut self, channel: &str) fails PgError {
+        let ident = try validate_identifier(channel)
+        let _ = try self.exec(&f"UNLISTEN {ident}")
+    }
+
+    /// Unsubscribes this connection from all `LISTEN` channels.
+    pub fn unlisten_all(&mut self) fails PgError {
+        let _ = try self.exec("UNLISTEN *")
+    }
+
+    /// Sends an asynchronous notification safely via `SELECT pg_notify($1, $2)`.
+    pub fn notify(&mut self, channel: &str, payload: &str) fails PgError {
+        let _ = try self.query("SELECT pg_notify($1, $2)", &[text(channel), text(payload)])
+    }
+
+    /// Drains and returns any asynchronous `Notification` messages buffered during prior queries.
+    pub fn poll_notifications(&mut self) -> [Notification] {
+        let mut out: [Notification] = []
+        if self.notifications.is_empty() {
+            return out
+        }
+        out.reserve(self.notifications.len())
+        for n in &self.notifications {
+            out.push(n.copy())
+        }
+        self.notifications.clear()
+        return out
+    }
+
+    pub fn has_notifications(&self) -> bool {
+        return !self.notifications.is_empty()
+    }
+
+    /// Waits up to `timeout_ms` (negative for unlimited) for the next `LISTEN`/`NOTIFY` message.
+    /// Returns `none` on timeout without closing or breaking the connection.
+    pub fn wait_notification(&mut self, timeout_ms: int) -> Notification? fails PgError {
+        if let queued = self.notifications.remove(0) {
+            return queued
+        }
+
+        let start_ns = clock.monotonic_ns()
+        let has_limit = timeout_ms >= 0
+        let limit_ns = has_limit ? timeout_ms * 1000000 : 0
+
+        while true {
+            let mut rem_ms = timeout_ms
+            if has_limit {
+                let elapsed_ns = clock.monotonic_ns() - start_ns
+                if elapsed_ns >= limit_ns {
+                    return none
+                }
+                rem_ms = ((limit_ns - elapsed_ns) / 1000000).max(1)
+            }
+
+            if self.buf.len() == self.pos {
+                self.io.wait(rem_ms) else err {
+                    let low = err.to_lower()
+                    if low.contains("time") || low.contains("timeout") {
+                        return none
+                    }
+                    self.is_broken = true
+                    fail PgError.local(f"wait_notification failed: {err}")
+                }
+            }
+
+            let msg = try self.read_message()
+            if msg.tag == 'A' {
+                return parse_notification_response(&msg.body)
+            } else if msg.tag == 'S' {
+                self.record_param(&msg.body)
+            } else if msg.tag == 'N' {
+                continue
+            } else if msg.tag == 'E' {
+                fail parse_error_response(&msg.body)
+            }
+        }
+    }
+
+    /// Streams `data` into PostgreSQL using `COPY ... FROM STDIN` and returns the inserted row count.
+    pub fn copy_in(&mut self, sql: &str, data: &[u8]) -> int fails PgError {
+        let wire = encode_simple_query(sql)
+        try self.send_raw(&wire)
+
+        let mut entered_copy = false
+        let mut first_err: PgError? = none
+        while !entered_copy {
+            let msg = try self.read_message()
+            if msg.tag == 'G' {
+                entered_copy = true
+            } else if msg.tag == 'E' {
+                if first_err.is_none() {
+                    first_err = parse_error_response(&msg.body)
+                }
+            } else if msg.tag == 'Z' {
+                if !msg.body.is_empty() {
+                    self.tx_status = msg.body[0]
+                }
+                if let err = first_err {
+                    fail err
+                }
+                fail PgError.local(str("COPY IN query did not enter CopyInResponse state"))
+            } else if msg.tag == 'A' {
+                self.notifications.push(parse_notification_response(&msg.body))
+            } else if msg.tag == 'S' {
+                self.record_param(&msg.body)
+            } else if msg.tag == 'N' {
+                continue
+            }
+        }
+
+        let chunk_size = 32768usize
+        let mut off = 0usize
+        while off < data.len() {
+            let end = (off + chunk_size).min(data.len())
+            let mut slice: [u8] = []
+            slice.reserve(end - off)
+            let mut k = off
+            while k < end {
+                slice.push(data[k])
+                k += 1
+            }
+            let frame = encode_copy_data(&slice)
+            try self.send_raw(&frame)
+            off = end
+        }
+
+        let done = encode_copy_done()
+        try self.send_raw(&done)
+
+        let res = try self.read_query_result()
+        return res.rows_affected
+    }
+
+    /// Streams rows out of PostgreSQL using `COPY ... TO STDOUT` and returns all received bytes.
+    pub fn copy_out(&mut self, sql: &str) -> [u8] fails PgError {
+        let wire = encode_simple_query(sql)
+        try self.send_raw(&wire)
+
+        let mut out: [u8] = []
+        let mut first_err: PgError? = none
+
+        while true {
+            let msg = try self.read_message()
+            if msg.tag == 'H' {
+                // CopyOutResponse — CopyData frames follow
+                continue
+            } else if msg.tag == 'd' {
+                for b in &msg.body { out.push(b) }
+            } else if msg.tag == 'c' || msg.tag == 'C' || msg.tag == 'N' {
+                continue
+            } else if msg.tag == 'A' {
+                self.notifications.push(parse_notification_response(&msg.body))
+            } else if msg.tag == 'S' {
+                self.record_param(&msg.body)
+            } else if msg.tag == 'E' {
+                if first_err.is_none() {
+                    first_err = parse_error_response(&msg.body)
+                }
+            } else if msg.tag == 'Z' {
+                if !msg.body.is_empty() {
+                    self.tx_status = msg.body[0]
+                }
+                if let err = first_err {
+                    fail err
+                }
+                return out
+            }
+        }
     }
 
     /// Gracefully sends the PostgreSQL Terminate (`'X'`) message.
@@ -241,6 +583,8 @@ pub struct Client {
                     self.backend_pid = read_i32_be(&msg.body, 0)
                     self.backend_secret = read_i32_be(&msg.body, 4)
                 }
+            } else if msg.tag == 'A' {
+                self.notifications.push(parse_notification_response(&msg.body))
             } else if msg.tag == 'Z' {
                 if !msg.body.is_empty() {
                     self.tx_status = msg.body[0]
@@ -249,7 +593,44 @@ pub struct Client {
             } else if msg.tag == 'E' {
                 fail parse_error_response(&msg.body)
             } else if msg.tag == 'N' {
-                // NoticeResponse — ignore during startup
+                continue
+            }
+        }
+    }
+
+    fn read_prepare_result(&mut self, name: &str, sql: &str) -> Statement fails PgError {
+        let mut param_oids: [i32] = []
+        let mut columns: [Column] = []
+        let mut first_err: PgError? = none
+
+        while true {
+            let msg = try self.read_message()
+            if msg.tag == 't' {
+                param_oids = parse_parameter_description(&msg.body)
+            } else if msg.tag == 'T' {
+                columns = parse_row_description(&msg.body)
+            } else if msg.tag == 'E' {
+                if first_err.is_none() {
+                    first_err = parse_error_response(&msg.body)
+                }
+            } else if msg.tag == 'A' {
+                self.notifications.push(parse_notification_response(&msg.body))
+            } else if msg.tag == 'S' {
+                self.record_param(&msg.body)
+            } else if msg.tag == 'Z' {
+                if !msg.body.is_empty() {
+                    self.tx_status = msg.body[0]
+                }
+                if let err = first_err {
+                    fail err
+                }
+                return Statement(
+                    name: name.copy(),
+                    sql: sql.copy(),
+                    param_oids: param_oids,
+                    columns: columns,
+                )
+            } else if msg.tag == '1' || msg.tag == 'n' || msg.tag == 'N' {
                 continue
             }
         }
@@ -282,6 +663,8 @@ pub struct Client {
                 if first_err.is_none() {
                     first_err = parse_error_response(&msg.body)
                 }
+            } else if msg.tag == 'A' {
+                self.notifications.push(parse_notification_response(&msg.body))
             } else if msg.tag == 'Z' {
                 if !msg.body.is_empty() {
                     self.tx_status = msg.body[0]
@@ -299,12 +682,79 @@ pub struct Client {
                 self.record_param(&msg.body)
             } else if msg.tag == '1' ||
                 msg.tag == '2' ||
+                msg.tag == '3' ||
                 msg.tag == 'n' ||
                 msg.tag == 'I' ||
-                msg.tag == 'N' ||
-                msg.tag == 'A'
+                msg.tag == 'N'
             {
-                // ParseComplete, BindComplete, NoData, EmptyQueryResponse, Notice, Notification
+                // ParseComplete, BindComplete, CloseComplete, NoData, EmptyQueryResponse, Notice
+                continue
+            }
+        }
+    }
+
+    fn read_batch_results(&mut self, expected: usize) -> [QueryResult] fails PgError {
+        let mut results: [QueryResult] = []
+        results.reserve(expected)
+        let mut columns: [Column] = []
+        let mut col_names: [str] = []
+        let mut rows: [Row] = []
+        let mut first_err: PgError? = none
+
+        while true {
+            let msg = try self.read_message()
+
+            if msg.tag == 'T' {
+                columns = parse_row_description(&msg.body)
+                col_names.clear()
+                for c in &columns {
+                    col_names.push(c.name.copy())
+                }
+            } else if msg.tag == 'n' {
+                columns.clear()
+                col_names.clear()
+            } else if msg.tag == 'D' {
+                rows.push(parse_data_row(&msg.body, &col_names))
+            } else if msg.tag == 'C' {
+                let mut pos = 0usize
+                let tag = read_cstr(&msg.body, &mut pos)
+                let affected = parse_command_tag_count(&tag)
+                results.push(QueryResult(
+                    columns: columns.copy(),
+                    rows: rows.copy(),
+                    command_tag: tag,
+                    rows_affected: affected,
+                ))
+                columns.clear()
+                col_names.clear()
+                rows.clear()
+            } else if msg.tag == 'I' {
+                results.push(QueryResult(
+                    columns: [],
+                    rows: [],
+                    command_tag: str(""),
+                    rows_affected: 0,
+                ))
+                columns.clear()
+                col_names.clear()
+                rows.clear()
+            } else if msg.tag == 'E' {
+                if first_err.is_none() {
+                    first_err = parse_error_response(&msg.body)
+                }
+            } else if msg.tag == 'A' {
+                self.notifications.push(parse_notification_response(&msg.body))
+            } else if msg.tag == 'S' {
+                self.record_param(&msg.body)
+            } else if msg.tag == 'Z' {
+                if !msg.body.is_empty() {
+                    self.tx_status = msg.body[0]
+                }
+                if let err = first_err {
+                    fail err
+                }
+                return results
+            } else if msg.tag == '1' || msg.tag == '2' || msg.tag == 'N' {
                 continue
             }
         }
@@ -375,9 +825,9 @@ pub struct Client {
     }
 }
 
-fn negotiate_ssl(tcp: net.TcpStream, cfg: &Config) -> Transport fails PgError {
+fn negotiate_ssl(tcp: net.TcpStream, cfg: &Config) -> NegotiatedTransport fails PgError {
     if cfg.ssl_mode == SslMode.Disable {
-        return Transport.Plain(tcp)
+        return NegotiatedTransport(io: Transport.Plain(tcp), is_tls: false)
     }
     let mut tcp = tcp
     let req = encode_ssl_request()
@@ -392,19 +842,25 @@ fn negotiate_ssl(tcp: net.TcpStream, cfg: &Config) -> Transport fails PgError {
         fail PgError.local(str("server closed connection during SSL negotiation"))
     }
     if reply[0] == 'S' {
-        let trust = tls.Trust.system() else err {
-            fail PgError.local(f"failed to load system TLS trust store: {err}")
+        let trust = if let pem = &cfg.ca_pem {
+            tls.Trust.from_pem(pem) else err {
+                fail PgError.local(f"failed to load custom TLS CA PEM: {err}")
+            }
+        } else {
+            tls.Trust.system() else err {
+                fail PgError.local(f"failed to load system TLS trust store: {err}")
+            }
         }
         let upgraded = tls.TlsStream.upgrade(tcp, &cfg.host, "", &trust, cfg.timeout_ms) else err {
             fail PgError.local(f"TLS upgrade failed: {err}")
         }
-        return Transport.Tls(upgraded)
+        return NegotiatedTransport(io: Transport.Tls(upgraded), is_tls: true)
     }
     if reply[0] == 'N' {
         if cfg.ssl_mode == SslMode.Require {
             fail PgError.local(str("PostgreSQL server does not support TLS (sslmode=require)"))
         }
-        return Transport.Plain(tcp)
+        return NegotiatedTransport(io: Transport.Plain(tcp), is_tls: false)
     }
     fail PgError.local(f"unexpected SSLRequest response byte {reply[0]}")
 }
@@ -425,7 +881,20 @@ fn bytes_slice_text(data: &[u8], start: usize) -> str? {
 
 struct PoolInner {
     idle: [Client]
+    active: usize
+    total_created: int
     max_idle: usize
+    max_open: usize
+    acquire_timeout_ms: int
+    health_check: bool
+    closed: bool
+}
+
+enum AcquireStep {
+    Reuse(Client)
+    Create
+    Wait
+    Closed
 }
 
 /// Thread- and task-safe connection pool for sharing PostgreSQL connections across tasks.
@@ -437,7 +906,34 @@ pub struct Pool {
         let cap = max_idle.max(1) as usize
         return Pool(
             config: config,
-            inner: sync.mutex(PoolInner(idle: [], max_idle: cap)),
+            inner: sync.mutex(PoolInner(
+                idle: [],
+                active: 0,
+                total_created: 0,
+                max_idle: cap,
+                max_open: 0,
+                acquire_timeout_ms: 10000,
+                health_check: false,
+                closed: false,
+            )),
+        )
+    }
+
+    pub fn with_config(config: Config, pool_cfg: PoolConfig) -> Pool {
+        let max_idle = pool_cfg.max_idle.max(0) as usize
+        let max_open = pool_cfg.max_open > 0 ? pool_cfg.max_open as usize : 0usize
+        return Pool(
+            config: config,
+            inner: sync.mutex(PoolInner(
+                idle: [],
+                active: 0,
+                total_created: 0,
+                max_idle: max_idle,
+                max_open: max_open,
+                acquire_timeout_ms: pool_cfg.acquire_timeout_ms,
+                health_check: pool_cfg.health_check,
+                closed: false,
+            )),
         )
     }
 
@@ -446,28 +942,89 @@ pub struct Pool {
         return Pool.new(cfg, max_idle)
     }
 
+    pub fn from_url_with_config(url: &str, pool_cfg: PoolConfig) -> Pool fails PgError {
+        let cfg = Config.parse_url(url) else err { fail PgError.local(err) }
+        return Pool.with_config(cfg, pool_cfg)
+    }
+
     /// Returns another handle to the same pool for use in another task.
     pub fn share(&self) -> Pool {
         return Pool(config: self.config.copy(), inner: self.inner.share())
     }
 
-    /// Checks out an idle connection or opens a fresh one if the pool is empty.
+    /// Checks out an idle connection or opens a fresh one, respecting `max_open` and `health_check`.
     pub fn acquire(&self) -> Client fails PgError {
-        let maybe = self.inner.with_lock(|p| p.idle.pop())
-        if let conn = maybe {
-            return conn
+        let start_ns = clock.monotonic_ns()
+        let timeout_ms = self.inner.with_lock(|p| p.acquire_timeout_ms)
+        let health_check = self.inner.with_lock(|p| p.health_check)
+
+        while true {
+            let step = self.inner.with_lock(|p| {
+                if p.closed {
+                    return AcquireStep.Closed
+                }
+                if p.max_open > 0 && p.active >= p.max_open {
+                    return AcquireStep.Wait
+                }
+                p.active += 1
+                if let conn = p.idle.pop() {
+                    return AcquireStep.Reuse(conn)
+                }
+                return AcquireStep.Create
+            })
+
+            when step {
+                Closed { fail PgError.local(str("connection pool is closed")) }
+                Wait {
+                    if timeout_ms >= 0 &&
+                        (clock.monotonic_ns() - start_ns) >= timeout_ms * 1000000
+                    {
+                        fail PgError.local(str("connection pool acquire timed out"))
+                    }
+                    sync.sleep_ms(5)
+                }
+                Reuse(conn) {
+                    let mut conn = conn
+                    if !health_check {
+                        return conn
+                    }
+                    let mut healthy = true
+                    conn.ping() else _ { healthy = false }
+                    if healthy {
+                        return conn
+                    }
+                    conn.close()
+                    // Re-try acquiring (release this slot first)
+                    self.inner.update(|p| {
+                        if p.active > 0 { p.active -= 1 }
+                    })
+                }
+                Create {
+                    let conn = Client.connect(&self.config) else err {
+                        self.inner.update(|p| {
+                            if p.active > 0 { p.active -= 1 }
+                        })
+                        fail err
+                    }
+                    self.inner.update(|p| { p.total_created += 1 })
+                    return conn
+                }
+            }
         }
-        return try Client.connect(&self.config)
     }
 
-    /// Returns a healthy idle connection to the pool (drops broken or in-transaction connections).
+    /// Returns a healthy idle connection to the pool (drops broken, in-transaction, or excess connections).
     pub fn release(&self, conn: Client) {
         if conn.is_closed() || conn.in_transaction() {
             conn.close()
+            self.inner.update(|p| {
+                if p.active > 0 { p.active -= 1 }
+            })
             return
         }
         self.inner.update_with(conn, |p, c| {
-            if p.idle.len() < p.max_idle {
+            if p.active > 0 { p.active -= 1 }
+            if !p.closed && p.idle.len() < p.max_idle {
                 p.idle.push(c)
             } else {
                 c.close()
@@ -475,7 +1032,30 @@ pub struct Pool {
         })
     }
 
+    /// Closes all idle connections and marks the pool closed so future `acquire` calls fail.
+    pub fn close_all(&self) {
+        self.inner.update(|p| {
+            p.closed = true
+            while true {
+                let c = p.idle.pop() else { break }
+                c.close()
+            }
+        })
+    }
+
     pub fn idle_count(&self) -> usize {
         return self.inner.with_lock(|p| p.idle.len())
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        return self.inner.with_lock(
+            |p| PoolStats(
+                active: p.active,
+                idle: p.idle.len(),
+                total_created: p.total_created,
+                max_open: p.max_open,
+                max_idle: p.max_idle,
+            ),
+        )
     }
 }

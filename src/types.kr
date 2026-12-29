@@ -1,4 +1,31 @@
 import { decode_hex, encode_hex } from "std/encoding"
+import "std/json"
+
+// Standard PostgreSQL built-in type OIDs (pg_type.h).
+pub const OID_BOOL: i32 = 16i32
+pub const OID_BYTEA: i32 = 17i32
+pub const OID_CHAR: i32 = 18i32
+pub const OID_INT8: i32 = 20i32
+pub const OID_INT2: i32 = 21i32
+pub const OID_INT4: i32 = 23i32
+pub const OID_TEXT: i32 = 25i32
+pub const OID_OID: i32 = 26i32
+pub const OID_JSON: i32 = 114i32
+pub const OID_FLOAT4: i32 = 700i32
+pub const OID_FLOAT8: i32 = 701i32
+pub const OID_BOOL_ARRAY: i32 = 1000i32
+pub const OID_INT2_ARRAY: i32 = 1005i32
+pub const OID_INT4_ARRAY: i32 = 1007i32
+pub const OID_TEXT_ARRAY: i32 = 1009i32
+pub const OID_INT8_ARRAY: i32 = 1016i32
+pub const OID_VARCHAR: i32 = 1043i32
+pub const OID_DATE: i32 = 1082i32
+pub const OID_TIME: i32 = 1083i32
+pub const OID_TIMESTAMP: i32 = 1114i32
+pub const OID_TIMESTAMPTZ: i32 = 1184i32
+pub const OID_NUMERIC: i32 = 1700i32
+pub const OID_UUID: i32 = 2950i32
+pub const OID_JSONB: i32 = 3802i32
 
 /// Detailed error returned by PostgreSQL or the client transport.
 pub struct PgError {
@@ -7,6 +34,10 @@ pub struct PgError {
     pub message: str
     pub detail: str?
     pub hint: str?
+    pub table: str?
+    pub column: str?
+    pub constraint: str?
+    pub position: str?
 
     pub fn local(message: str) -> PgError {
         return PgError(
@@ -15,6 +46,10 @@ pub struct PgError {
             message: message,
             detail: none,
             hint: none,
+            table: none,
+            column: none,
+            constraint: none,
+            position: none,
         )
     }
 
@@ -41,6 +76,10 @@ pub enum Param {
     Float(float)
     Bool(bool)
     Bytes([u8])
+    Json(str)
+    IntArray([int])
+    TextArray([str])
+    BoolArray([bool])
 }
 
 pub fn null() -> Param { return Param.Null }
@@ -60,10 +99,187 @@ pub fn bytes(v: &[u8]) -> Param {
     return Param.Bytes(out)
 }
 
+pub fn json_str(v: &str) -> Param { return Param.Json(v.copy()) }
+
+pub fn json_val(v: &json.Json) -> Param { return Param.Json(json.stringify(v)) }
+
+pub fn int_array(vals: &[int]) -> Param {
+    let mut out: [int] = []
+    out.reserve(vals.len())
+    for n in vals { out.push(n) }
+    return Param.IntArray(out)
+}
+
+pub fn text_array(vals: &[str]) -> Param {
+    let mut out: [str] = []
+    out.reserve(vals.len())
+    for s in vals { out.push(s.copy()) }
+    return Param.TextArray(out)
+}
+
+pub fn bool_array(vals: &[bool]) -> Param {
+    let mut out: [bool] = []
+    out.reserve(vals.len())
+    for b in vals { out.push(b) }
+    return Param.BoolArray(out)
+}
+
 /// Metadata for one column returned by a query.
 pub struct Column {
     pub name: str
     pub type_oid: i32
+}
+
+/// Metadata for a server-side prepared statement returned by `Client.prepare`.
+pub struct Statement {
+    pub name: str
+    pub sql: str
+    pub param_oids: [i32]
+    pub columns: [Column]
+}
+
+/// A single queued statement inside a pipelined `Batch`.
+pub struct BatchItem {
+    pub sql: str
+    pub params: [Param]
+}
+
+/// A pipelined batch of queries/statements sent in one round-trip via `Client.exec_batch`.
+pub struct Batch {
+    pub items: [BatchItem]
+
+    pub fn new() -> Batch {
+        return Batch(items: [])
+    }
+
+    pub fn push(&mut self, sql: &str, params: &[Param]) {
+        self.items.push(BatchItem(sql: sql.copy(), params: params.copy()))
+    }
+
+    pub fn query(&mut self, sql: &str, params: &[Param]) {
+        self.push(sql, params)
+    }
+
+    pub fn execute(&mut self, sql: &str, params: &[Param]) {
+        self.push(sql, params)
+    }
+
+    pub fn len(&self) -> usize { return self.items.len() }
+
+    pub fn is_empty(&self) -> bool { return self.items.is_empty() }
+
+    pub fn clear(&mut self) { self.items.clear() }
+}
+
+/// Transaction isolation level for `Client.begin_with`.
+pub enum IsolationLevel {
+    Default
+    ReadUncommitted
+    ReadCommitted
+    RepeatableRead
+    Serializable
+}
+
+/// Options for starting a transaction with explicit isolation level and access mode.
+pub struct TxOptions {
+    pub isolation: IsolationLevel
+    pub read_only: bool
+    pub deferrable: bool
+
+    pub fn new() -> TxOptions {
+        return TxOptions(isolation: IsolationLevel.Default, read_only: false, deferrable: false)
+    }
+
+    pub fn with_isolation(self, level: IsolationLevel) -> TxOptions {
+        let mut next = self
+        next.isolation = level
+        return next
+    }
+
+    pub fn with_read_only(self, read_only: bool) -> TxOptions {
+        let mut next = self
+        next.read_only = read_only
+        return next
+    }
+
+    pub fn with_deferrable(self, deferrable: bool) -> TxOptions {
+        let mut next = self
+        next.deferrable = deferrable
+        return next
+    }
+
+    pub fn to_begin_sql(&self) -> str {
+        let mut modes: [str] = []
+        when self.isolation {
+            Default {}
+            ReadUncommitted { modes.push(str("ISOLATION LEVEL READ UNCOMMITTED")) }
+            ReadCommitted { modes.push(str("ISOLATION LEVEL READ COMMITTED")) }
+            RepeatableRead { modes.push(str("ISOLATION LEVEL REPEATABLE READ")) }
+            Serializable { modes.push(str("ISOLATION LEVEL SERIALIZABLE")) }
+        }
+        if self.read_only {
+            modes.push(str("READ ONLY"))
+        }
+        if self.deferrable {
+            modes.push(str("DEFERRABLE"))
+        }
+        if modes.is_empty() {
+            return str("BEGIN")
+        }
+        let mut sql = str("BEGIN ")
+        let mut i = 0usize
+        while i < modes.len() {
+            if i > 0 { sql.push_str(", ") }
+            sql.push_str(&modes[i])
+            i += 1
+        }
+        return sql
+    }
+}
+
+/// Asynchronous notification received via PostgreSQL `LISTEN` / `NOTIFY`.
+pub struct Notification {
+    pub backend_pid: i32
+    pub channel: str
+    pub payload: str
+}
+
+/// Configuration for `Pool.with_config`.
+pub struct PoolConfig {
+    pub max_idle: int
+    pub max_open: int
+    pub acquire_timeout_ms: int
+    pub health_check: bool
+
+    pub fn new(max_idle: int, max_open: int) -> PoolConfig {
+        return PoolConfig(
+            max_idle: max_idle,
+            max_open: max_open,
+            acquire_timeout_ms: 10000,
+            health_check: false,
+        )
+    }
+
+    pub fn with_acquire_timeout(self, ms: int) -> PoolConfig {
+        let mut next = self
+        next.acquire_timeout_ms = ms
+        return next
+    }
+
+    pub fn with_health_check(self, enabled: bool) -> PoolConfig {
+        let mut next = self
+        next.health_check = enabled
+        return next
+    }
+}
+
+/// Live snapshot of connection pool utilization returned by `Pool.stats`.
+pub struct PoolStats {
+    pub active: usize
+    pub idle: usize
+    pub total_created: int
+    pub max_open: usize
+    pub max_idle: usize
 }
 
 /// A single result row with typed accessors by 0-based column index or column name.
@@ -129,11 +345,7 @@ pub struct Row {
 
     pub fn get_bool(&self, idx: usize) -> bool? {
         let s = self.get_str(idx) else { return none }
-        return when s {
-            "t" | "true" | "TRUE" | "1" { true }
-            "f" | "false" | "FALSE" | "0" { false }
-            _ { none }
-        }
+        return parse_pg_bool(s)
     }
 
     pub fn col_bool(&self, name: &str) -> bool? {
@@ -156,6 +368,81 @@ pub struct Row {
         let idx = self.index_of(name) else { return none }
         return self.get_bytes(idx)
     }
+
+    /// Parses a PostgreSQL `json` or `jsonb` column into a `std/json` value.
+    pub fn get_json(&self, idx: usize) -> json.Json? {
+        let s = self.get_str(idx) else { return none }
+        return json.parse(s) else _ { return none }
+    }
+
+    pub fn col_json(&self, name: &str) -> json.Json? {
+        let idx = self.index_of(name) else { return none }
+        return self.get_json(idx)
+    }
+
+    /// Parses a 1D PostgreSQL array column preserving element-level `NULL`s as `none`.
+    pub fn get_array(&self, idx: usize) -> [str?]? {
+        let s = self.get_str(idx) else { return none }
+        return parse_pg_array(s)
+    }
+
+    pub fn col_array(&self, name: &str) -> [str?]? {
+        let idx = self.index_of(name) else { return none }
+        return self.get_array(idx)
+    }
+
+    /// Parses a non-null 1D text array column (`TEXT[]`, `VARCHAR[]`, etc.).
+    pub fn get_str_array(&self, idx: usize) -> [str]? {
+        let elems = self.get_array(idx) else { return none }
+        let mut out: [str] = []
+        out.reserve(elems.len())
+        for el in &elems {
+            let v = el else { return none }
+            out.push(v.copy())
+        }
+        return out
+    }
+
+    pub fn col_str_array(&self, name: &str) -> [str]? {
+        let idx = self.index_of(name) else { return none }
+        return self.get_str_array(idx)
+    }
+
+    /// Parses a non-null 1D integer array column (`INT2[]`, `INT4[]`, `INT8[]`).
+    pub fn get_int_array(&self, idx: usize) -> [int]? {
+        let elems = self.get_array(idx) else { return none }
+        let mut out: [int] = []
+        out.reserve(elems.len())
+        for el in elems {
+            let v = el else { return none }
+            let n = v.parse_int() else { return none }
+            out.push(n)
+        }
+        return out
+    }
+
+    pub fn col_int_array(&self, name: &str) -> [int]? {
+        let idx = self.index_of(name) else { return none }
+        return self.get_int_array(idx)
+    }
+
+    /// Parses a non-null 1D boolean array column (`BOOL[]`).
+    pub fn get_bool_array(&self, idx: usize) -> [bool]? {
+        let elems = self.get_array(idx) else { return none }
+        let mut out: [bool] = []
+        out.reserve(elems.len())
+        for el in &elems {
+            let v = el else { return none }
+            let b = parse_pg_bool(v) else { return none }
+            out.push(b)
+        }
+        return out
+    }
+
+    pub fn col_bool_array(&self, name: &str) -> [bool]? {
+        let idx = self.index_of(name) else { return none }
+        return self.get_bool_array(idx)
+    }
 }
 
 /// Result of a PostgreSQL query, holding columns, rows, command tag, and affected row count.
@@ -172,6 +459,132 @@ pub struct QueryResult {
     pub fn first(&self) -> &Row? from self { return self.rows.first() }
 }
 
+fn parse_pg_bool(s: &str) -> bool? {
+    return when s {
+        "t" | "true" | "TRUE" | "1" { true }
+        "f" | "false" | "FALSE" | "0" { false }
+        _ { none }
+    }
+}
+
+pub fn encode_pg_int_array(vals: &[int]) -> str {
+    let mut out = str("{")
+    let mut i = 0usize
+    while i < vals.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(&f"{vals[i]}")
+        i += 1
+    }
+    out.push_str("}")
+    return out
+}
+
+pub fn encode_pg_bool_array(vals: &[bool]) -> str {
+    let mut out = str("{")
+    let mut i = 0usize
+    while i < vals.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(vals[i] ? "true" : "false")
+        i += 1
+    }
+    out.push_str("}")
+    return out
+}
+
+/// Encodes a string slice as a PostgreSQL text array literal (`{"a","b,c","d\"e"}`).
+pub fn encode_pg_text_array(vals: &[str]) -> str {
+    let mut raw: [u8] = ['{']
+    let mut i = 0usize
+    while i < vals.len() {
+        if i > 0 { raw.push(',') }
+        raw.push('"')
+        for b in vals[i].bytes() {
+            if b == '\\' || b == '"' {
+                raw.push('\\')
+            }
+            raw.push(b)
+        }
+        raw.push('"')
+        i += 1
+    }
+    raw.push('}')
+    return str.from_utf8(raw) else str("{}")
+}
+
+/// Parses a PostgreSQL 1D array literal such as `{1,NULL,"a,b","NULL","c\"d"}` into `[str?]`.
+pub fn parse_pg_array(text: &str) -> [str?]? {
+    let bs = text.bytes()
+    if bs.len() < 2 || bs[0] != '{' || bs[bs.len() - 1] != '}' {
+        return none
+    }
+    if bs.len() == 2 {
+        return []
+    }
+
+    let mut out: [str?] = []
+    let mut pos = 1usize
+    let end = bs.len() - 1
+
+    while pos < end {
+        if bs[pos] == '"' {
+            pos += 1
+            let mut elem: [u8] = []
+            let mut closed = false
+            while pos < end {
+                let b = bs[pos]
+                if b == '\\' {
+                    pos += 1
+                    if pos >= end { return none }
+                    elem.push(bs[pos])
+                    pos += 1
+                } else if b == '"' {
+                    pos += 1
+                    closed = true
+                    break
+                } else {
+                    elem.push(b)
+                    pos += 1
+                }
+            }
+            if !closed { return none }
+            let s = str.from_utf8(elem) else _ { return none }
+            out.push(s)
+        } else {
+            let mut elem: [u8] = []
+            while pos < end && bs[pos] != ',' {
+                if bs[pos] == '{' || bs[pos] == '}' || bs[pos] == '"' {
+                    return none
+                }
+                elem.push(bs[pos])
+                pos += 1
+            }
+            if elem.is_empty() {
+                return none
+            }
+            let s = str.from_utf8(elem) else _ { return none }
+            if s.to_upper() == "NULL" {
+                out.push(none)
+            } else {
+                out.push(s)
+            }
+        }
+
+        if pos == end {
+            break
+        }
+        if bs[pos] != ',' {
+            return none
+        }
+        pos += 1
+        if pos == end {
+            // Trailing comma without following element
+            return none
+        }
+    }
+
+    return out
+}
+
 pub fn encode_param_text(p: &Param) -> str? {
     return when p {
         Null { none }
@@ -180,10 +593,43 @@ pub fn encode_param_text(p: &Param) -> str? {
         Float(n) { f"{n}" }
         Bool(b) { b ? str("true") : str("false") }
         Bytes(data) { f"\\x{encode_hex(data)}" }
+        Json(s) { s.copy() }
+        IntArray(vals) { encode_pg_int_array(vals) }
+        TextArray(vals) { encode_pg_text_array(vals) }
+        BoolArray(vals) { encode_pg_bool_array(vals) }
     }
 }
 
-/// Extracts affected row count from PostgreSQL command tags such as `"INSERT 0 3"`, `"UPDATE 5"`, `"DELETE 2"`.
+/// Validates a safe unquoted PostgreSQL identifier (used by savepoints and LISTEN/UNLISTEN).
+pub fn validate_identifier(name: &str) -> str fails PgError {
+    let bs = name.bytes()
+    if bs.is_empty() || bs.len() > 63 {
+        fail PgError.local(f"invalid PostgreSQL identifier '{name}'")
+    }
+    let first = bs[0]
+    let valid_first = (first >= 'a' && first <= 'z') ||
+        (first >= 'A' && first <= 'Z') ||
+        first == '_'
+    if !valid_first {
+        fail PgError.local(f"invalid PostgreSQL identifier '{name}'")
+    }
+    let mut i = 1usize
+    while i < bs.len() {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z') ||
+            (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') ||
+            b == '_' ||
+            b == '$'
+        if !ok {
+            fail PgError.local(f"invalid PostgreSQL identifier '{name}'")
+        }
+        i += 1
+    }
+    return name.copy()
+}
+
+/// Extracts affected row count from PostgreSQL command tags such as `"INSERT 0 3"`, `"UPDATE 5"`, `"COPY 100"`.
 pub fn parse_command_tag_count(tag: &str) -> int {
     let parts = tag.trim().split(" ")
     if let last = parts.last() {

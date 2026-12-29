@@ -2,6 +2,7 @@
 
 pub const PROTOCOL_V3: i32 = 196608i32
 pub const SSL_REQUEST_CODE: i32 = 80877103i32
+pub const CANCEL_REQUEST_CODE: i32 = 80877102i32
 
 pub struct WireMessage {
     pub tag: u8
@@ -54,6 +55,15 @@ pub fn encode_ssl_request() -> [u8] {
     let mut out: [u8] = []
     push_i32_be(&mut out, 8i32)
     push_i32_be(&mut out, SSL_REQUEST_CODE)
+    return out
+}
+
+pub fn encode_cancel_request(pid: i32, secret: i32) -> [u8] {
+    let mut out: [u8] = []
+    push_i32_be(&mut out, 16i32)
+    push_i32_be(&mut out, CANCEL_REQUEST_CODE)
+    push_i32_be(&mut out, pid)
+    push_i32_be(&mut out, secret)
     return out
 }
 
@@ -112,46 +122,130 @@ pub fn encode_simple_query(sql: &str) -> [u8] {
     return out
 }
 
+pub fn push_parse(out: &mut [u8], stmt_name: &str, sql: &str) {
+    let mut body: [u8] = []
+    push_cstr(&mut body, stmt_name)
+    push_cstr(&mut body, sql)
+    push_i16_be(&mut body, 0i16)
+    push_framed(out, 'P', &body)
+}
+
+pub fn push_bind(out: &mut [u8], portal_name: &str, stmt_name: &str, params: &[Param]) {
+    let mut body: [u8] = []
+    push_cstr(&mut body, portal_name)
+    push_cstr(&mut body, stmt_name)
+    push_i16_be(&mut body, 0i16)
+    push_i16_be(&mut body, params.len() as i16)
+    for p in params {
+        if let text_val = encode_param_text(p) {
+            push_i32_be(&mut body, text_val.len() as i32)
+            for b in text_val.bytes() { body.push(b) }
+        } else {
+            push_i32_be(&mut body, -1i32)
+        }
+    }
+    push_i16_be(&mut body, 0i16)
+    push_framed(out, 'B', &body)
+}
+
+pub fn push_describe_statement(out: &mut [u8], stmt_name: &str) {
+    let mut body: [u8] = ['S']
+    push_cstr(&mut body, stmt_name)
+    push_framed(out, 'D', &body)
+}
+
+pub fn push_describe_portal(out: &mut [u8], portal_name: &str) {
+    let mut body: [u8] = ['P']
+    push_cstr(&mut body, portal_name)
+    push_framed(out, 'D', &body)
+}
+
+pub fn push_execute(out: &mut [u8], portal_name: &str, max_rows: i32) {
+    let mut body: [u8] = []
+    push_cstr(&mut body, portal_name)
+    push_i32_be(&mut body, max_rows)
+    push_framed(out, 'E', &body)
+}
+
+pub fn push_close_statement(out: &mut [u8], stmt_name: &str) {
+    let mut body: [u8] = ['S']
+    push_cstr(&mut body, stmt_name)
+    push_framed(out, 'C', &body)
+}
+
+pub fn push_sync(out: &mut [u8]) {
+    push_framed(out, 'S', &[])
+}
+
 /// Encodes an Extended Query batch: Parse + Bind + Describe(Portal) + Execute + Sync.
 pub fn encode_extended_query(sql: &str, params: &[Param]) -> [u8] {
     let mut out: [u8] = []
+    push_parse(&mut out, "", sql)
+    push_bind(&mut out, "", "", params)
+    push_describe_portal(&mut out, "")
+    push_execute(&mut out, "", 0i32)
+    push_sync(&mut out)
+    return out
+}
 
-    // Parse ('P'): unnamed statement "", sql, 0 explicit param OIDs (let Postgres infer types)
-    let mut parse_body: [u8] = []
-    parse_body.push(0u8)
-    push_cstr(&mut parse_body, sql)
-    push_i16_be(&mut parse_body, 0i16)
-    push_framed(&mut out, 'P', &parse_body)
+/// Encodes Parse + Describe(Statement) + Sync for a named prepared statement.
+pub fn encode_prepare(stmt_name: &str, sql: &str) -> [u8] {
+    let mut out: [u8] = []
+    push_parse(&mut out, stmt_name, sql)
+    push_describe_statement(&mut out, stmt_name)
+    push_sync(&mut out)
+    return out
+}
 
-    // Bind ('B'): unnamed portal "", unnamed statement "", 0 param format codes (all text),
-    // N param values, 0 result format codes (all text)
-    let mut bind_body: [u8] = []
-    bind_body.push(0u8)
-    bind_body.push(0u8)
-    push_i16_be(&mut bind_body, 0i16)
-    push_i16_be(&mut bind_body, params.len() as i16)
-    for p in params {
-        if let text_val = encode_param_text(p) {
-            push_i32_be(&mut bind_body, text_val.len() as i32)
-            for b in text_val.bytes() { bind_body.push(b) }
-        } else {
-            push_i32_be(&mut bind_body, -1i32)
-        }
+/// Encodes Bind + Describe(Portal) + Execute + Sync for a previously prepared statement.
+pub fn encode_execute_prepared(stmt_name: &str, params: &[Param]) -> [u8] {
+    let mut out: [u8] = []
+    push_bind(&mut out, "", stmt_name, params)
+    push_describe_portal(&mut out, "")
+    push_execute(&mut out, "", 0i32)
+    push_sync(&mut out)
+    return out
+}
+
+/// Encodes Close(Statement) + Sync to deallocate a named prepared statement.
+pub fn encode_close_statement(stmt_name: &str) -> [u8] {
+    let mut out: [u8] = []
+    push_close_statement(&mut out, stmt_name)
+    push_sync(&mut out)
+    return out
+}
+
+/// Encodes a pipelined batch of statements followed by a single Sync.
+pub fn encode_batch(items: &[BatchItem]) -> [u8] {
+    let mut out: [u8] = []
+    for item in items {
+        push_parse(&mut out, "", &item.sql)
+        push_bind(&mut out, "", "", &item.params)
+        push_describe_portal(&mut out, "")
+        push_execute(&mut out, "", 0i32)
     }
-    push_i16_be(&mut bind_body, 0i16)
-    push_framed(&mut out, 'B', &bind_body)
+    push_sync(&mut out)
+    return out
+}
 
-    // Describe ('D'): 'P' (portal) + ""
-    let desc_body: [u8] = ['P', 0u8]
-    push_framed(&mut out, 'D', &desc_body)
+pub fn encode_copy_data(chunk: &[u8]) -> [u8] {
+    let mut out: [u8] = []
+    out.reserve(chunk.len() + 5)
+    push_framed(&mut out, 'd', chunk)
+    return out
+}
 
-    // Execute ('E'): portal "" + max_rows = 0 (unlimited)
-    let mut exec_body: [u8] = [0u8]
-    push_i32_be(&mut exec_body, 0i32)
-    push_framed(&mut out, 'E', &exec_body)
+pub fn encode_copy_done() -> [u8] {
+    let mut out: [u8] = []
+    push_framed(&mut out, 'c', &[])
+    return out
+}
 
-    // Sync ('S'): empty body
-    push_framed(&mut out, 'S', &[])
+pub fn encode_copy_fail(reason: &str) -> [u8] {
+    let mut body: [u8] = []
+    push_cstr(&mut body, reason)
+    let mut out: [u8] = []
+    push_framed(&mut out, 'f', &body)
     return out
 }
 
@@ -184,6 +278,10 @@ pub fn parse_error_response(body: &[u8]) -> PgError {
     let mut message = str("PostgreSQL error")
     let mut detail: str? = none
     let mut hint: str? = none
+    let mut table: str? = none
+    let mut column: str? = none
+    let mut constraint: str? = none
+    let mut position: str? = none
 
     let mut pos = 0usize
     while pos < body.len() {
@@ -203,10 +301,59 @@ pub fn parse_error_response(body: &[u8]) -> PgError {
             detail = val
         } else if field_type == 'H' {
             hint = val
+        } else if field_type == 't' {
+            table = val
+        } else if field_type == 'c' {
+            column = val
+        } else if field_type == 'n' {
+            constraint = val
+        } else if field_type == 'P' {
+            position = val
         }
     }
 
-    return PgError(severity: severity, code: code, message: message, detail: detail, hint: hint)
+    return PgError(
+        severity: severity,
+        code: code,
+        message: message,
+        detail: detail,
+        hint: hint,
+        table: table,
+        column: column,
+        constraint: constraint,
+        position: position,
+    )
+}
+
+pub fn parse_parameter_description(body: &[u8]) -> [i32] {
+    if body.len() < 2 {
+        return []
+    }
+    let count = read_i16_be(body, 0) as int
+    let mut oids: [i32] = []
+    if count <= 0 {
+        return oids
+    }
+    oids.reserve(count as usize)
+    let mut pos = 2usize
+    let mut i = 0
+    while i < count && pos + 4 <= body.len() {
+        oids.push(read_i32_be(body, pos))
+        pos += 4
+        i += 1
+    }
+    return oids
+}
+
+pub fn parse_notification_response(body: &[u8]) -> Notification {
+    if body.len() < 4 {
+        return Notification(backend_pid: 0i32, channel: str(""), payload: str(""))
+    }
+    let pid = read_i32_be(body, 0)
+    let mut pos = 4usize
+    let channel = read_cstr(body, &mut pos)
+    let payload = read_cstr(body, &mut pos)
+    return Notification(backend_pid: pid, channel: channel, payload: payload)
 }
 
 pub fn parse_row_description(body: &[u8]) -> [Column] {

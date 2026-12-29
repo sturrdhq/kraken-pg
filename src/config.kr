@@ -15,6 +15,7 @@ pub struct Config {
     pub password: str?
     pub database: str
     pub ssl_mode: SslMode
+    pub ca_pem: str?
     pub timeout_ms: int
     pub application_name: str
 
@@ -26,6 +27,7 @@ pub struct Config {
             password: none,
             database: database.copy(),
             ssl_mode: SslMode.Prefer,
+            ca_pem: none,
             timeout_ms: 10000,
             application_name: str("kraken-pg"),
         )
@@ -40,6 +42,13 @@ pub struct Config {
     pub fn with_ssl(self, mode: SslMode) -> Config {
         let mut next = self
         next.ssl_mode = mode
+        return next
+    }
+
+    /// Configures a custom PEM-encoded CA or self-signed server certificate for TLS verification.
+    pub fn with_ca_pem(self, pem: &str) -> Config {
+        let mut next = self
+        next.ca_pem = pem.copy()
         return next
     }
 
@@ -158,6 +167,7 @@ pub struct Config {
             password: password,
             database: database,
             ssl_mode: ssl_mode,
+            ca_pem: none,
             timeout_ms: timeout_ms,
             application_name: app_name,
         )
