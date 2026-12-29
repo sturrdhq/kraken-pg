@@ -1,0 +1,165 @@
+import { percent_decode } from "std/http"
+
+/// TLS negotiation mode for PostgreSQL connections.
+pub enum SslMode {
+    Disable
+    Prefer
+    Require
+}
+
+/// Connection configuration for a PostgreSQL server.
+pub struct Config {
+    pub host: str
+    pub port: u16
+    pub user: str
+    pub password: str?
+    pub database: str
+    pub ssl_mode: SslMode
+    pub timeout_ms: int
+    pub application_name: str
+
+    pub fn new(host: &str, port: u16, user: &str, database: &str) -> Config {
+        return Config(
+            host: host.copy(),
+            port: port,
+            user: user.copy(),
+            password: none,
+            database: database.copy(),
+            ssl_mode: SslMode.Prefer,
+            timeout_ms: 10000,
+            application_name: str("kraken-pg"),
+        )
+    }
+
+    pub fn with_password(self, password: &str) -> Config {
+        let mut next = self
+        next.password = password.copy()
+        return next
+    }
+
+    pub fn with_ssl(self, mode: SslMode) -> Config {
+        let mut next = self
+        next.ssl_mode = mode
+        return next
+    }
+
+    pub fn with_timeout(self, ms: int) -> Config {
+        let mut next = self
+        next.timeout_ms = ms
+        return next
+    }
+
+    pub fn with_app_name(self, name: &str) -> Config {
+        let mut next = self
+        next.application_name = name.copy()
+        return next
+    }
+
+    /// Parses `postgres://user[:pass]@host[:port][/database][?sslmode=disable|prefer|require&connect_timeout=10]`
+    /// (also accepts `postgresql://`).
+    pub fn parse_url(url: &str) -> Config fails str {
+        let s = url.trim()
+        let mut rest: &str = ""
+        if let stripped = s.strip_prefix("postgresql://") {
+            rest = stripped
+        } else if let stripped = s.strip_prefix("postgres://") {
+            rest = stripped
+        } else {
+            fail f"invalid PostgreSQL URL '{url}' (expected postgres:// or postgresql://)"
+        }
+
+        let mut query: &str = ""
+        let mut before_q = rest
+        if let qpos = rest.find("?") {
+            before_q = rest.slice(0, qpos) else ""
+            query = rest.slice(qpos + 1, rest.len()) else ""
+        }
+
+        let mut user = str("postgres")
+        let mut password: str? = none
+        let mut host_and_db = before_q
+        if let at = before_q.find("@") {
+            let auth = before_q.slice(0, at) else ""
+            host_and_db = before_q.slice(at + 1, before_q.len()) else ""
+            if let colon = auth.find(":") {
+                let raw_u = auth.slice(0, colon) else ""
+                let raw_p = auth.slice(colon + 1, auth.len()) else ""
+                if !raw_u.is_empty() {
+                    user = percent_decode(raw_u) else raw_u.copy()
+                }
+                password = percent_decode(raw_p) else raw_p.copy()
+            } else if !auth.is_empty() {
+                user = percent_decode(auth) else auth.copy()
+            }
+        }
+
+        let mut host_port = host_and_db
+        let mut database = user.copy()
+        if let slash = host_and_db.find("/") {
+            host_port = host_and_db.slice(0, slash) else ""
+            let raw_db = host_and_db.slice(slash + 1, host_and_db.len()) else ""
+            if !raw_db.is_empty() {
+                database = percent_decode(raw_db) else raw_db.copy()
+            }
+        }
+
+        let mut host: &str = host_port
+        let mut port: u16 = 5432u16
+        if let colon = host_port.find(":") {
+            host = host_port.slice(0, colon) else ""
+            let port_str = host_port.slice(colon + 1, host_port.len()) else ""
+            let parsed = port_str.parse_int() else { fail f"invalid port '{port_str}'" }
+            if parsed < 1 || parsed > 65535 {
+                fail f"port out of range: {parsed}"
+            }
+            port = parsed as u16
+        }
+
+        if host.is_empty() {
+            fail f"missing host in PostgreSQL URL '{url}'"
+        }
+
+        let mut ssl_mode = SslMode.Prefer
+        let mut timeout_ms = 10000
+        let mut app_name = str("kraken-pg")
+
+        if !query.is_empty() {
+            for pair in query.split("&") {
+                if pair.is_empty() { continue }
+                let eq = pair.find("=") else { continue }
+                let k = (pair.slice(0, eq) else "").to_lower()
+                let v = pair.slice(eq + 1, pair.len()) else ""
+                if k == "sslmode" {
+                    let lv = v.to_lower()
+                    if lv == "disable" {
+                        ssl_mode = SslMode.Disable
+                    } else if lv == "prefer" || lv == "allow" {
+                        ssl_mode = SslMode.Prefer
+                    } else if lv == "require" || lv == "verify-ca" || lv == "verify-full" {
+                        ssl_mode = SslMode.Require
+                    } else {
+                        fail f"unsupported sslmode '{v}'"
+                    }
+                } else if k == "connect_timeout" {
+                    let secs = v.parse_int() else { fail f"invalid connect_timeout '{v}'" }
+                    if secs > 0 {
+                        timeout_ms = secs * 1000
+                    }
+                } else if k == "application_name" {
+                    app_name = percent_decode(v) else v.copy()
+                }
+            }
+        }
+
+        return Config(
+            host: host.copy(),
+            port: port,
+            user: user,
+            password: password,
+            database: database,
+            ssl_mode: ssl_mode,
+            timeout_ms: timeout_ms,
+            application_name: app_name,
+        )
+    }
+}

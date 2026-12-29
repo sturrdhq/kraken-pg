@@ -1,0 +1,481 @@
+import "std/net"
+import "std/sync"
+import Mutex from "std/sync"
+import "std/tls"
+
+enum Transport {
+    Plain(net.TcpStream)
+    Tls(tls.TlsStream)
+
+    fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
+        return when self {
+            Plain(s) { try s.read(buf, max, timeout_ms) }
+            Tls(s) { try s.read(buf, max, timeout_ms) }
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str {
+        when self {
+            Plain(s) { try s.write_all(data, timeout_ms) }
+            Tls(s) { try s.write_all(data, timeout_ms) }
+        }
+    }
+}
+
+/// A live PostgreSQL v3.0 client connection supporting plain TCP and `SSLRequest` TLS upgrade,
+/// SCRAM-SHA-256 / MD5 / cleartext / trust auth, parameterized queries, and transactions.
+pub struct Client {
+    io: Transport
+    buf: [u8]
+    pos: usize
+    pub timeout_ms: int
+    pub server_params: [str: str]
+    pub backend_pid: i32
+    pub backend_secret: i32
+    tx_status: u8
+    is_broken: bool
+
+    /// Connects using a `postgres://` or `postgresql://` URL.
+    pub fn connect_url(url: &str) -> Client fails PgError {
+        let cfg = Config.parse_url(url) else err { fail PgError.local(err) }
+        return try Client.connect(&cfg)
+    }
+
+    /// Connects using an explicit `Config`.
+    pub fn connect(cfg: &Config) -> Client fails PgError {
+        let tcp = net.TcpStream.connect(&cfg.host, cfg.port, cfg.timeout_ms) else err {
+            fail PgError.local(f"connect failed: {err}")
+        }
+
+        let transport = try negotiate_ssl(tcp, cfg)
+        let mut client = Client(
+            io: transport,
+            buf: [],
+            pos: 0,
+            timeout_ms: cfg.timeout_ms,
+            server_params: [:],
+            backend_pid: 0i32,
+            backend_secret: 0i32,
+            tx_status: 'I',
+            is_broken: false,
+        )
+
+        let startup = encode_startup(&cfg.user, &cfg.database, &cfg.application_name)
+        try client.send_raw(&startup)
+        try client.authenticate(cfg)
+        return client
+    }
+
+    /// Returns `true` if this connection is currently inside an open transaction (`'T'` or `'E'`).
+    pub fn in_transaction(&self) -> bool {
+        return self.tx_status == 'T' || self.tx_status == 'E'
+    }
+
+    /// Returns `true` if the connection experienced a transport failure.
+    pub fn is_closed(&self) -> bool {
+        return self.is_broken
+    }
+
+    /// Sends a lightweight `SELECT 1` health check.
+    pub fn ping(&mut self) fails PgError {
+        let _ = try self.query("SELECT 1", &[])
+    }
+
+    /// Executes a Simple Query string (supports multi-statement DDL scripts) and returns affected rows.
+    pub fn exec(&mut self, sql: &str) -> int fails PgError {
+        let wire = encode_simple_query(sql)
+        try self.send_raw(&wire)
+        let res = try self.read_query_result()
+        return res.rows_affected
+    }
+
+    /// Executes a parameterized SQL statement (`$1`, `$2`, ...) and returns affected row count.
+    pub fn execute(&mut self, sql: &str, params: &[Param]) -> int fails PgError {
+        let res = try self.query(sql, params)
+        return res.rows_affected
+    }
+
+    /// Executes a parameterized SQL query (`$1`, `$2`, ...) via the Extended Query Protocol.
+    pub fn query(&mut self, sql: &str, params: &[Param]) -> QueryResult fails PgError {
+        let wire = encode_extended_query(sql, params)
+        try self.send_raw(&wire)
+        return try self.read_query_result()
+    }
+
+    /// Executes a parameterized query and returns the first row, failing if zero rows were returned.
+    pub fn query_one(&mut self, sql: &str, params: &[Param]) -> Row fails PgError {
+        let res = try self.query(sql, params)
+        if res.rows.is_empty() {
+            fail PgError.local(str("query returned no rows"))
+        }
+        return res.rows[0].copy()
+    }
+
+    /// Executes a parameterized query and returns the first row, or `none` if zero rows were returned.
+    pub fn query_opt(&mut self, sql: &str, params: &[Param]) -> Row? fails PgError {
+        let res = try self.query(sql, params)
+        if res.rows.is_empty() {
+            return none
+        }
+        return res.rows[0].copy()
+    }
+
+    pub fn begin(&mut self) fails PgError {
+        let _ = try self.exec("BEGIN")
+    }
+
+    pub fn commit(&mut self) fails PgError {
+        let _ = try self.exec("COMMIT")
+    }
+
+    pub fn rollback(&mut self) fails PgError {
+        let _ = try self.exec("ROLLBACK")
+    }
+
+    /// Gracefully sends the PostgreSQL Terminate (`'X'`) message.
+    pub fn close(self) {
+        let mut s = self
+        if !s.is_broken {
+            let term = encode_terminate()
+            s.io.write_all(&term, 1000) else _ {}
+            s.is_broken = true
+        }
+    }
+
+    fn authenticate(&mut self, cfg: &Config) fails PgError {
+        let mut scram_first: ScramFirst? = none
+        let mut scram_final: ScramFinal? = none
+
+        while true {
+            let msg = try self.read_message()
+
+            if msg.tag == 'R' {
+                if msg.body.len() < 4 {
+                    fail PgError.local(str("truncated Authentication message"))
+                }
+                let auth_code = read_i32_be(&msg.body, 0) as int
+
+                if auth_code == 0 {
+                    // AuthenticationOk
+                    continue
+                } else if auth_code == 3 {
+                    // AuthenticationCleartextPassword
+                    let pw = &cfg.password else {
+                        fail PgError.local(str(
+                            "PostgreSQL requested password, but none was configured",
+                        ))
+                    }
+                    let reply = encode_password_message(pw)
+                    try self.send_raw(&reply)
+                } else if auth_code == 5 {
+                    // AuthenticationMD5Password
+                    if msg.body.len() < 8 {
+                        fail PgError.local(str("truncated MD5 salt from PostgreSQL"))
+                    }
+                    let pw = &cfg.password else {
+                        fail PgError.local(str(
+                            "PostgreSQL requested MD5 password, but none was configured",
+                        ))
+                    }
+                    let salt: [u8] = [msg.body[4], msg.body[5], msg.body[6], msg.body[7]]
+                    let hashed = pg_md5_password(&cfg.user, pw, &salt)
+                    let reply = encode_password_message(&hashed)
+                    try self.send_raw(&reply)
+                } else if auth_code == 10 {
+                    // AuthenticationSASL
+                    let mut pos = 4usize
+                    let mut has_scram = false
+                    while pos < msg.body.len() {
+                        let mech = read_cstr(&msg.body, &mut pos)
+                        if mech.is_empty() { break }
+                        if mech == "SCRAM-SHA-256" {
+                            has_scram = true
+                        }
+                    }
+                    if !has_scram {
+                        fail PgError.local(str(
+                            "PostgreSQL did not offer SCRAM-SHA-256 authentication",
+                        ))
+                    }
+                    let first = scram_start()
+                    let init_wire = encode_sasl_initial("SCRAM-SHA-256", &first.message)
+                    scram_first = first
+                    try self.send_raw(&init_wire)
+                } else if auth_code == 11 {
+                    // AuthenticationSASLContinue
+                    let first = &scram_first else {
+                        fail PgError.local(str("unexpected SASLContinue without initial handshake"))
+                    }
+                    let pw = &cfg.password else {
+                        fail PgError.local(str(
+                            "PostgreSQL requested SCRAM password, but none was configured",
+                        ))
+                    }
+                    let srv_first = bytes_slice_text(&msg.body, 4) else {
+                        fail PgError.local(str("invalid UTF-8 in SCRAM server-first-message"))
+                    }
+                    let fin = scram_finish(first, pw, &srv_first) else err {
+                        fail PgError.local(err)
+                    }
+                    let resp_wire = encode_sasl_response(&fin.message)
+                    scram_final = fin
+                    try self.send_raw(&resp_wire)
+                } else if auth_code == 12 {
+                    // AuthenticationSASLFinal
+                    let fin = &scram_final else {
+                        fail PgError.local(str("unexpected SASLFinal without SCRAM state"))
+                    }
+                    let srv_final = bytes_slice_text(&msg.body, 4) else {
+                        fail PgError.local(str("invalid UTF-8 in SCRAM server-final-message"))
+                    }
+                    scram_verify_server(fin, &srv_final) else err {
+                        fail PgError.local(err)
+                    }
+                } else {
+                    fail PgError.local(f"unsupported PostgreSQL authentication method {auth_code}")
+                }
+            } else if msg.tag == 'S' {
+                self.record_param(&msg.body)
+            } else if msg.tag == 'K' {
+                if msg.body.len() >= 8 {
+                    self.backend_pid = read_i32_be(&msg.body, 0)
+                    self.backend_secret = read_i32_be(&msg.body, 4)
+                }
+            } else if msg.tag == 'Z' {
+                if !msg.body.is_empty() {
+                    self.tx_status = msg.body[0]
+                }
+                return
+            } else if msg.tag == 'E' {
+                fail parse_error_response(&msg.body)
+            } else if msg.tag == 'N' {
+                // NoticeResponse — ignore during startup
+                continue
+            }
+        }
+    }
+
+    fn read_query_result(&mut self) -> QueryResult fails PgError {
+        let mut columns: [Column] = []
+        let mut col_names: [str] = []
+        let mut rows: [Row] = []
+        let mut command_tag = str("")
+        let mut rows_affected = 0
+        let mut first_err: PgError? = none
+
+        while true {
+            let msg = try self.read_message()
+
+            if msg.tag == 'T' {
+                columns = parse_row_description(&msg.body)
+                col_names.clear()
+                for c in &columns {
+                    col_names.push(c.name.copy())
+                }
+            } else if msg.tag == 'D' {
+                rows.push(parse_data_row(&msg.body, &col_names))
+            } else if msg.tag == 'C' {
+                let mut pos = 0usize
+                command_tag = read_cstr(&msg.body, &mut pos)
+                rows_affected = parse_command_tag_count(&command_tag)
+            } else if msg.tag == 'E' {
+                if first_err.is_none() {
+                    first_err = parse_error_response(&msg.body)
+                }
+            } else if msg.tag == 'Z' {
+                if !msg.body.is_empty() {
+                    self.tx_status = msg.body[0]
+                }
+                if let err = first_err {
+                    fail err
+                }
+                return QueryResult(
+                    columns: columns,
+                    rows: rows,
+                    command_tag: command_tag,
+                    rows_affected: rows_affected,
+                )
+            } else if msg.tag == 'S' {
+                self.record_param(&msg.body)
+            } else if msg.tag == '1' ||
+                msg.tag == '2' ||
+                msg.tag == 'n' ||
+                msg.tag == 'I' ||
+                msg.tag == 'N' ||
+                msg.tag == 'A'
+            {
+                // ParseComplete, BindComplete, NoData, EmptyQueryResponse, Notice, Notification
+                continue
+            }
+        }
+    }
+
+    fn record_param(&mut self, body: &[u8]) {
+        let mut pos = 0usize
+        let k = read_cstr(body, &mut pos)
+        let v = read_cstr(body, &mut pos)
+        if !k.is_empty() {
+            self.server_params[k] = v
+        }
+    }
+
+    fn send_raw(&mut self, data: &[u8]) fails PgError {
+        self.io.write_all(data, self.timeout_ms) else err {
+            self.is_broken = true
+            fail PgError.local(f"write failed: {err}")
+        }
+    }
+
+    fn refill(&mut self) fails PgError {
+        if self.pos > 0 {
+            if self.pos == self.buf.len() {
+                self.buf.clear()
+                self.pos = 0
+            } else if self.pos >= 8192 {
+                self.buf.remove_range(0, self.pos)
+                self.pos = 0
+            }
+        }
+        let got = self.io.read(&mut self.buf, 16384, self.timeout_ms) else err {
+            self.is_broken = true
+            fail PgError.local(f"read failed: {err}")
+        }
+        if got == 0 {
+            self.is_broken = true
+            fail PgError.local(str("PostgreSQL server closed connection unexpectedly"))
+        }
+    }
+
+    fn read_exact(&mut self, n: usize) -> [u8] fails PgError {
+        while self.buf.len() - self.pos < n {
+            try self.refill()
+        }
+        let mut out: [u8] = []
+        out.reserve(n)
+        let mut i = 0usize
+        while i < n {
+            out.push(self.buf[self.pos + i])
+            i += 1
+        }
+        self.pos += n
+        return out
+    }
+
+    fn read_message(&mut self) -> WireMessage fails PgError {
+        let hdr = try self.read_exact(5)
+        let tag = hdr[0]
+        let total_len = read_i32_be(&hdr, 1) as int
+        if total_len < 4 {
+            self.is_broken = true
+            fail PgError.local(f"invalid PostgreSQL message length {total_len}")
+        }
+        let body_len = (total_len - 4) as usize
+        let body = body_len > 0 ? try self.read_exact(body_len) : []
+        return WireMessage(tag: tag, body: body)
+    }
+}
+
+fn negotiate_ssl(tcp: net.TcpStream, cfg: &Config) -> Transport fails PgError {
+    if cfg.ssl_mode == SslMode.Disable {
+        return Transport.Plain(tcp)
+    }
+    let mut tcp = tcp
+    let req = encode_ssl_request()
+    tcp.write_all(&req, cfg.timeout_ms) else err {
+        fail PgError.local(f"SSLRequest write failed: {err}")
+    }
+    let mut reply: [u8] = []
+    let got = tcp.read(&mut reply, 1, cfg.timeout_ms) else err {
+        fail PgError.local(f"SSLRequest read failed: {err}")
+    }
+    if got == 0 {
+        fail PgError.local(str("server closed connection during SSL negotiation"))
+    }
+    if reply[0] == 'S' {
+        let trust = tls.Trust.system() else err {
+            fail PgError.local(f"failed to load system TLS trust store: {err}")
+        }
+        let upgraded = tls.TlsStream.upgrade(tcp, &cfg.host, "", &trust, cfg.timeout_ms) else err {
+            fail PgError.local(f"TLS upgrade failed: {err}")
+        }
+        return Transport.Tls(upgraded)
+    }
+    if reply[0] == 'N' {
+        if cfg.ssl_mode == SslMode.Require {
+            fail PgError.local(str("PostgreSQL server does not support TLS (sslmode=require)"))
+        }
+        return Transport.Plain(tcp)
+    }
+    fail PgError.local(f"unexpected SSLRequest response byte {reply[0]}")
+}
+
+fn bytes_slice_text(data: &[u8], start: usize) -> str? {
+    let mut sub: [u8] = []
+    if start < data.len() {
+        sub.reserve(data.len() - start)
+        let mut i = start
+        while i < data.len() {
+            sub.push(data[i])
+            i += 1
+        }
+    }
+    let t = sub.text() else { return none }
+    return t.copy()
+}
+
+struct PoolInner {
+    idle: [Client]
+    max_idle: usize
+}
+
+/// Thread- and task-safe connection pool for sharing PostgreSQL connections across tasks.
+pub struct Pool {
+    config: Config
+    inner: Mutex[PoolInner]
+
+    pub fn new(config: Config, max_idle: int) -> Pool {
+        let cap = max_idle.max(1) as usize
+        return Pool(
+            config: config,
+            inner: sync.mutex(PoolInner(idle: [], max_idle: cap)),
+        )
+    }
+
+    pub fn from_url(url: &str, max_idle: int) -> Pool fails PgError {
+        let cfg = Config.parse_url(url) else err { fail PgError.local(err) }
+        return Pool.new(cfg, max_idle)
+    }
+
+    /// Returns another handle to the same pool for use in another task.
+    pub fn share(&self) -> Pool {
+        return Pool(config: self.config.copy(), inner: self.inner.share())
+    }
+
+    /// Checks out an idle connection or opens a fresh one if the pool is empty.
+    pub fn acquire(&self) -> Client fails PgError {
+        let maybe = self.inner.with_lock(|p| p.idle.pop())
+        if let conn = maybe {
+            return conn
+        }
+        return try Client.connect(&self.config)
+    }
+
+    /// Returns a healthy idle connection to the pool (drops broken or in-transaction connections).
+    pub fn release(&self, conn: Client) {
+        if conn.is_closed() || conn.in_transaction() {
+            conn.close()
+            return
+        }
+        self.inner.update_with(conn, |p, c| {
+            if p.idle.len() < p.max_idle {
+                p.idle.push(c)
+            } else {
+                c.close()
+            }
+        })
+    }
+
+    pub fn idle_count(&self) -> usize {
+        return self.inner.with_lock(|p| p.idle.len())
+    }
+}

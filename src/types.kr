@@ -1,0 +1,193 @@
+import { decode_hex, encode_hex } from "std/encoding"
+
+/// Detailed error returned by PostgreSQL or the client transport.
+pub struct PgError {
+    pub severity: str
+    pub code: str
+    pub message: str
+    pub detail: str?
+    pub hint: str?
+
+    pub fn local(message: str) -> PgError {
+        return PgError(
+            severity: str("ERROR"),
+            code: str(""),
+            message: message,
+            detail: none,
+            hint: none,
+        )
+    }
+
+    pub fn display(&self) -> str {
+        let mut out = self.code.is_empty() ? self.message.copy() : f"[{self.code}] {self.message}"
+        if let d = &self.detail {
+            if !d.is_empty() {
+                out.push_str(&f" ({d})")
+            }
+        }
+        return out
+    }
+}
+
+impl Debug for PgError {
+    fn string(&self) -> str { return self.display() }
+}
+
+/// Typed query parameter bound safely via the PostgreSQL Extended Query Protocol (`$1`, `$2`, ...).
+pub enum Param {
+    Null
+    Text(str)
+    Int(int)
+    Float(float)
+    Bool(bool)
+    Bytes([u8])
+}
+
+pub fn null() -> Param { return Param.Null }
+
+pub fn text(v: &str) -> Param { return Param.Text(v.copy()) }
+
+pub fn num(v: int) -> Param { return Param.Int(v) }
+
+pub fn decimal(v: float) -> Param { return Param.Float(v) }
+
+pub fn flag(v: bool) -> Param { return Param.Bool(v) }
+
+pub fn bytes(v: &[u8]) -> Param {
+    let mut out: [u8] = []
+    out.reserve(v.len())
+    for b in v { out.push(b) }
+    return Param.Bytes(out)
+}
+
+/// Metadata for one column returned by a query.
+pub struct Column {
+    pub name: str
+    pub type_oid: i32
+}
+
+/// A single result row with typed accessors by 0-based column index or column name.
+pub struct Row {
+    pub columns: [str]
+    pub values: [str?]
+
+    pub fn len(&self) -> usize { return self.values.len() }
+
+    pub fn is_empty(&self) -> bool { return self.values.is_empty() }
+
+    pub fn index_of(&self, name: &str) -> usize? {
+        let mut i = 0usize
+        while i < self.columns.len() {
+            if self.columns[i] == name {
+                return i
+            }
+            i += 1
+        }
+        return none
+    }
+
+    pub fn is_null(&self, idx: usize) -> bool {
+        let cell = self.values.get(idx) else { return true }
+        return cell.is_none()
+    }
+
+    pub fn col_is_null(&self, name: &str) -> bool {
+        let idx = self.index_of(name) else { return true }
+        return self.is_null(idx)
+    }
+
+    pub fn get_str(&self, idx: usize) -> &str? from self {
+        let cell = self.values.get(idx) else { return none }
+        if let val = cell { return val }
+        return none
+    }
+
+    pub fn col_str(&self, name: &str) -> &str? from self {
+        let idx = self.index_of(name) else { return none }
+        return self.get_str(idx)
+    }
+
+    pub fn get_int(&self, idx: usize) -> int? {
+        let s = self.get_str(idx) else { return none }
+        return s.parse_int()
+    }
+
+    pub fn col_int(&self, name: &str) -> int? {
+        let idx = self.index_of(name) else { return none }
+        return self.get_int(idx)
+    }
+
+    pub fn get_float(&self, idx: usize) -> float? {
+        let s = self.get_str(idx) else { return none }
+        return s.parse_float()
+    }
+
+    pub fn col_float(&self, name: &str) -> float? {
+        let idx = self.index_of(name) else { return none }
+        return self.get_float(idx)
+    }
+
+    pub fn get_bool(&self, idx: usize) -> bool? {
+        let s = self.get_str(idx) else { return none }
+        return when s {
+            "t" | "true" | "TRUE" | "1" { true }
+            "f" | "false" | "FALSE" | "0" { false }
+            _ { none }
+        }
+    }
+
+    pub fn col_bool(&self, name: &str) -> bool? {
+        let idx = self.index_of(name) else { return none }
+        return self.get_bool(idx)
+    }
+
+    /// Decodes a PostgreSQL `bytea` column (hex format `\x...`).
+    pub fn get_bytes(&self, idx: usize) -> [u8]? {
+        let s = self.get_str(idx) else { return none }
+        if let hex = s.strip_prefix("\\x") {
+            return decode_hex(hex)
+        }
+        let mut raw: [u8] = []
+        for b in s.bytes() { raw.push(b) }
+        return raw
+    }
+
+    pub fn col_bytes(&self, name: &str) -> [u8]? {
+        let idx = self.index_of(name) else { return none }
+        return self.get_bytes(idx)
+    }
+}
+
+/// Result of a PostgreSQL query, holding columns, rows, command tag, and affected row count.
+pub struct QueryResult {
+    pub columns: [Column]
+    pub rows: [Row]
+    pub command_tag: str
+    pub rows_affected: int
+
+    pub fn len(&self) -> usize { return self.rows.len() }
+
+    pub fn is_empty(&self) -> bool { return self.rows.is_empty() }
+
+    pub fn first(&self) -> &Row? from self { return self.rows.first() }
+}
+
+pub fn encode_param_text(p: &Param) -> str? {
+    return when p {
+        Null { none }
+        Text(s) { s.copy() }
+        Int(n) { f"{n}" }
+        Float(n) { f"{n}" }
+        Bool(b) { b ? str("true") : str("false") }
+        Bytes(data) { f"\\x{encode_hex(data)}" }
+    }
+}
+
+/// Extracts affected row count from PostgreSQL command tags such as `"INSERT 0 3"`, `"UPDATE 5"`, `"DELETE 2"`.
+pub fn parse_command_tag_count(tag: &str) -> int {
+    let parts = tag.trim().split(" ")
+    if let last = parts.last() {
+        return last.parse_int() else 0
+    }
+    return 0
+}

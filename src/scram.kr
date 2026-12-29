@@ -1,0 +1,122 @@
+import "std/crypto"
+import { decode_base64, encode_base64 } from "std/encoding"
+import "std/hash"
+import "std/os"
+
+pub struct ScramFirst {
+    pub client_nonce: str
+    pub client_first_bare: str
+    pub message: str
+}
+
+pub struct ScramFinal {
+    pub message: str
+    pub expected_server_sig: [u8; 32]
+}
+
+/// Generates the client-first message for RFC 5802 / RFC 7677 SCRAM-SHA-256.
+pub fn scram_start() -> ScramFirst {
+    let raw_nonce = os.random_bytes(18)
+    let nonce = encode_base64(&raw_nonce)
+    return scram_start_with_nonce(&nonce)
+}
+
+/// Deterministic variant of `scram_start` for RFC 7677 test vectors.
+pub fn scram_start_with_nonce(nonce: &str) -> ScramFirst {
+    let bare = f"n=,r={nonce}"
+    return ScramFirst(
+        client_nonce: nonce.copy(),
+        client_first_bare: bare.copy(),
+        message: f"n,,{bare}",
+    )
+}
+
+/// Processes the server-first-message (`r=...,s=...,i=...`) and produces the client-final-message
+/// along with the expected server verification signature.
+pub fn scram_finish(
+    first: &ScramFirst,
+    password: &str,
+    server_first: &str,
+) -> ScramFinal fails str {
+    let mut combined_nonce = str("")
+    let mut salt_b64 = str("")
+    let mut iterations = 0
+
+    for attr in server_first.split(",") {
+        if let v = attr.strip_prefix("r=") {
+            combined_nonce = v.copy()
+        } else if let v = attr.strip_prefix("s=") {
+            salt_b64 = v.copy()
+        } else if let v = attr.strip_prefix("i=") {
+            iterations = v.parse_int() else { fail f"invalid SCRAM iteration count '{v}'" }
+        }
+    }
+
+    if !combined_nonce.starts_with(&first.client_nonce) ||
+        combined_nonce.len() <= first.client_nonce.len()
+    {
+        fail str("SCRAM server nonce does not extend client nonce")
+    }
+    if iterations < 1 || iterations > 1000000 {
+        fail f"SCRAM iteration count out of range: {iterations}"
+    }
+    let salt = decode_base64(&salt_b64) else {
+        fail str("invalid base64 salt in SCRAM server-first-message")
+    }
+
+    let salted_pw = try crypto.pbkdf2_hmac_sha256(password.bytes(), &salt, iterations as u32, 32)
+    let client_key = crypto.hmac_sha256(&salted_pw, "Client Key".bytes())
+    let mut ck_list: [u8] = []
+    ck_list.reserve(32)
+    for b in client_key { ck_list.push(b) }
+
+    let stored_key = hash.sha256(&ck_list)
+    let mut sk_list: [u8] = []
+    sk_list.reserve(32)
+    for b in stored_key { sk_list.push(b) }
+
+    // GS2 header "n,," base64-encoded is "biws".
+    let client_final_no_proof = f"c=biws,r={combined_nonce}"
+    let auth_msg = f"{first.client_first_bare},{server_first},{client_final_no_proof}"
+
+    let client_sig = crypto.hmac_sha256(&sk_list, auth_msg.bytes())
+    let mut proof: [u8] = []
+    proof.reserve(32)
+    for i in 0..32 {
+        proof.push(client_key[i] ^ client_sig[i])
+    }
+
+    let server_key = crypto.hmac_sha256(&salted_pw, "Server Key".bytes())
+    let mut srv_key_list: [u8] = []
+    srv_key_list.reserve(32)
+    for b in server_key { srv_key_list.push(b) }
+    let expected_server_sig = crypto.hmac_sha256(&srv_key_list, auth_msg.bytes())
+
+    let proof_b64 = encode_base64(&proof)
+    return ScramFinal(
+        message: f"{client_final_no_proof},p={proof_b64}",
+        expected_server_sig: expected_server_sig,
+    )
+}
+
+/// Verifies the server-final-message (`v=<base64_sig>`) in constant time.
+pub fn scram_verify_server(final_state: &ScramFinal, server_final: &str) fails str {
+    let mut sig_b64: str? = none
+    for attr in server_final.split(",") {
+        if let v = attr.strip_prefix("v=") {
+            sig_b64 = v.copy()
+        } else if let e = attr.strip_prefix("e=") {
+            fail f"SCRAM server error: {e}"
+        }
+    }
+    let raw_b64 = sig_b64 else { fail str("missing `v=` verifier in SCRAM server-final-message") }
+    let got = decode_base64(&raw_b64) else {
+        fail str("invalid base64 verifier in SCRAM server-final-message")
+    }
+    let mut expected: [u8] = []
+    expected.reserve(32)
+    for b in final_state.expected_server_sig { expected.push(b) }
+    if !crypto.constant_time_eq(&got, &expected) {
+        fail str("SCRAM server signature verification failed")
+    }
+}

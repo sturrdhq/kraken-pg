@@ -1,0 +1,130 @@
+import { encode_hex } from "std/encoding"
+
+fn rotl32(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32u32 - n))
+}
+
+/// Computes RFC 1321 MD5 digest (used only for legacy PostgreSQL `md5` password auth).
+pub fn md5(data: &[u8]) -> [u8; 16] {
+    let bit_len = (data.len() as u64) * 8u64
+
+    let mut msg: [u8] = []
+    msg.reserve(data.len() + 72)
+    for b in data { msg.push(b) }
+    msg.push(0x80u8)
+    while msg.len() % 64 != 56 {
+        msg.push(0u8)
+    }
+    for shift in 0..8 {
+        msg.push(((bit_len >> ((shift * 8) as u64)) & 0xffu64) as u8)
+    }
+
+    let k_tbl: [u32; 64] = [
+        0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32, 0xf57c0fafu32, 0x4787c62au32,
+        0xa8304613u32, 0xfd469501u32, 0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+        0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32, 0xf61e2562u32, 0xc040b340u32,
+        0x265e5a51u32, 0xe9b6c7aau32, 0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+        0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32, 0xa9e3e905u32, 0xfcefa3f8u32,
+        0x676f02d9u32, 0x8d2a4c8au32, 0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+        0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32, 0x289b7ec6u32, 0xeaa127fau32,
+        0xd4ef3085u32, 0x04881d05u32, 0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+        0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32, 0x655b59c3u32, 0x8f0ccc92u32,
+        0xffeff47du32, 0x85845dd1u32, 0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+        0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+    ]
+    let s_tbl: [u32; 64] = [
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32,
+        12u32, 17u32, 22u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32,
+        20u32, 5u32, 9u32, 14u32, 20u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32,
+        11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32,
+        15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    ]
+
+    let mut a0: u32 = 0x67452301u32
+    let mut b0: u32 = 0xefcdab89u32
+    let mut c0: u32 = 0x98badcfeu32
+    let mut d0: u32 = 0x10325476u32
+
+    let mut m: [u32; 16] = [0u32; 16]
+    let mut offset = 0usize
+    while offset < msg.len() {
+        let mut i = 0usize
+        while i < 16 {
+            let p = offset + i * 4
+            m[i] = (msg[p] as u32) |
+                ((msg[p + 1] as u32) << 8u32) |
+                ((msg[p + 2] as u32) << 16u32) |
+                ((msg[p + 3] as u32) << 24u32)
+            i += 1
+        }
+
+        let mut a = a0
+        let mut b = b0
+        let mut c = c0
+        let mut d = d0
+
+        let mut r = 0usize
+        while r < 64 {
+            let mut f: u32 = 0u32
+            let mut g: usize = 0usize
+            if r < 16 {
+                f = (b & c) | ((~b) & d)
+                g = r
+            } else if r < 32 {
+                f = (d & b) | ((~d) & c)
+                g = (5 * r + 1) % 16
+            } else if r < 48 {
+                f = b ^ c ^ d
+                g = (3 * r + 5) % 16
+            } else {
+                f = c ^ (b | (~d))
+                g = (7 * r) % 16
+            }
+            let sum = a.wrapping_add(f).wrapping_add(k_tbl[r]).wrapping_add(m[g])
+            a = d
+            d = c
+            c = b
+            b = b.wrapping_add(rotl32(sum, s_tbl[r]))
+            r += 1
+        }
+
+        a0 = a0.wrapping_add(a)
+        b0 = b0.wrapping_add(b)
+        c0 = c0.wrapping_add(c)
+        d0 = d0.wrapping_add(d)
+        offset += 64
+    }
+
+    let mut out: [u8; 16] = [0u8; 16]
+    write_le32(&mut out, 0, a0)
+    write_le32(&mut out, 4, b0)
+    write_le32(&mut out, 8, c0)
+    write_le32(&mut out, 12, d0)
+    return out
+}
+
+fn write_le32(out: &mut [u8; 16], at: usize, v: u32) {
+    out[at] = (v & 0xffu32) as u8
+    out[at + 1] = ((v >> 8u32) & 0xffu32) as u8
+    out[at + 2] = ((v >> 16u32) & 0xffu32) as u8
+    out[at + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+/// Computes PostgreSQL's `md5<hex>` authentication response for `(user, password, salt4)`.
+pub fn pg_md5_password(user: &str, password: &str, salt: &[u8]) -> str {
+    let inner_in = f"{password}{user}"
+    let d1 = md5(inner_in.bytes())
+    let mut d1_list: [u8] = []
+    for b in d1 { d1_list.push(b) }
+    let hex1 = encode_hex(&d1_list)
+
+    let mut outer_in: [u8] = []
+    outer_in.reserve(hex1.len() + salt.len())
+    for b in hex1.bytes() { outer_in.push(b) }
+    for b in salt { outer_in.push(b) }
+
+    let d2 = md5(&outer_in)
+    let mut d2_list: [u8] = []
+    for b in d2 { d2_list.push(b) }
+    return f"md5{encode_hex(&d2_list)}"
+}

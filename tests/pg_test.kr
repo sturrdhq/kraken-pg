@@ -1,0 +1,523 @@
+import "pg"
+import { Client, Config, Pool, SslMode } from "pg"
+import { encode_base64, encode_hex } from "std/encoding"
+import "std/net"
+import "std/os"
+import "std/sync"
+
+fn md5_hex(text: &str) -> str {
+    let d = pg.md5(text.bytes())
+    let mut out: [u8] = []
+    for b in d { out.push(b) }
+    return encode_hex(&out)
+}
+
+test "MD5 matches RFC 1321 test vectors and PostgreSQL md5 password format" {
+    assert(md5_hex("") == "d41d8cd98f00b204e9800998ecf8427e")
+    assert(md5_hex("a") == "0cc175b9c0f1b6a831c399e269772661")
+    assert(md5_hex("abc") == "900150983cd24fb0d6963f7d28e17f72")
+    assert(md5_hex("message digest") == "f96b697d7cb7938d525a2f31aaf161d0")
+    assert(md5_hex("abcdefghijklmnopqrstuvwxyz") == "c3fcd3d76192e4007dfb496cca67e13b")
+    assert(
+        md5_hex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") ==
+            "d174ab98d277d9f5a5611c2c9f419d9f",
+    )
+
+    let salt: [u8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let hashed = pg.pg_md5_password("postgres", "secret", &salt)
+    assert(hashed.starts_with("md5") && hashed.len() == 35)
+}
+
+test "SCRAM-SHA-256 matches RFC 7677 Section 3 vector and rejects spoofing" {
+    let first = pg.scram_start_with_nonce("rOprNGfwEbeRWgbNEkqO")
+    assert(first.message == "n,,n=,r=rOprNGfwEbeRWgbNEkqO")
+
+    let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let fin = pg.scram_finish(&first, "pencil", server_first) else err {
+        assert(false, f"scram_finish failed: {err}")
+        return
+    }
+    assert(fin.message.starts_with(
+        "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=",
+    ))
+
+    let mut expected_bytes: [u8] = []
+    for b in fin.expected_server_sig { expected_bytes.push(b) }
+    let valid_v = f"v={encode_base64(&expected_bytes)}"
+    pg.scram_verify_server(&fin, &valid_v) else err {
+        assert(false, f"valid server sig failed: {err}")
+    }
+
+    let mut bad_rejected = false
+    pg.scram_verify_server(&fin, "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") else _ {
+        bad_rejected = true
+    }
+    assert(bad_rejected)
+
+    let mut err_rejected = false
+    pg.scram_verify_server(&fin, "e=invalid-proof") else _ {
+        err_rejected = true
+    }
+    assert(err_rejected)
+
+    // Spoofed server nonce not starting with client nonce must fail
+    let spoofed = pg.scram_finish(
+        &first,
+        "pencil",
+        "r=WRONGNONCE1234567890,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+    ) else _ {
+        pg.ScramFinal(message: str(""), expected_server_sig: [0u8; 32])
+    }
+    assert(spoofed.message.is_empty())
+
+    // Server nonce identical to client nonce (no server entropy) must fail
+    let no_entropy = pg.scram_finish(
+        &first,
+        "pencil",
+        "r=rOprNGfwEbeRWgbNEkqO,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+    ) else _ {
+        pg.ScramFinal(message: str(""), expected_server_sig: [0u8; 32])
+    }
+    assert(no_entropy.message.is_empty())
+
+    // Zero iteration count must fail
+    let zero_iter = pg.scram_finish(
+        &first,
+        "pencil",
+        "r=rOprNGfwEbeRWgbNEkqOxyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0",
+    ) else _ {
+        pg.ScramFinal(message: str(""), expected_server_sig: [0u8; 32])
+    }
+    assert(zero_iter.message.is_empty())
+}
+
+test "URL parsing handles credentials, percent-encoding, sslmode, and invalid inputs" {
+    let c1 = Config.parse_url(
+        "postgres://ada:p%40ss%20word@db.internal:5433/appdb?sslmode=require&connect_timeout=15&application_name=billing",
+    ) else err {
+        assert(false, f"parse_url failed: {err}")
+        return
+    }
+    assert(c1.user == "ada")
+    assert((c1.password else "") == "p@ss word")
+    assert(c1.host == "db.internal" && c1.port == 5433u16 && c1.database == "appdb")
+    assert(
+        c1.ssl_mode == SslMode.Require &&
+            c1.timeout_ms == 15000 &&
+            c1.application_name == "billing",
+    )
+
+    let c2 = Config.parse_url("postgresql://localhost") else _ {
+        assert(false)
+        return
+    }
+    assert(
+        c2.host == "localhost" &&
+            c2.port == 5432u16 &&
+            c2.user == "postgres" &&
+            c2.database == "postgres",
+    )
+    assert(c2.ssl_mode == SslMode.Prefer)
+
+    let c3 = Config.parse_url("postgres://alice@127.0.0.1/my%20db?sslmode=disable") else _ {
+        assert(false)
+        return
+    }
+    assert(
+        c3.user == "alice" &&
+            c3.password.is_none() &&
+            c3.database == "my db" &&
+            c3.ssl_mode == SslMode.Disable,
+    )
+
+    let bad_scheme = Config.parse_url("mysql://localhost/db") else _ {
+        Config.new("", 1u16, "", "")
+    }
+    assert(bad_scheme.host.is_empty())
+
+    let bad_port = Config.parse_url("postgres://localhost:99999/db") else _ {
+        Config.new("", 1u16, "", "")
+    }
+    assert(bad_port.host.is_empty())
+
+    let bad_ssl = Config.parse_url("postgres://localhost/db?sslmode=bogus") else _ {
+        Config.new("", 1u16, "", "")
+    }
+    assert(bad_ssl.host.is_empty())
+}
+
+test "wire error response, data row types, bytea, NULLs, and command tags" {
+    let mut err_body: [u8] = ['S']
+    pg.push_cstr(&mut err_body, "ERROR")
+    err_body.push('C')
+    pg.push_cstr(&mut err_body, "23505")
+    err_body.push('M')
+    pg.push_cstr(&mut err_body, "duplicate key value violates unique constraint")
+    err_body.push('D')
+    pg.push_cstr(&mut err_body, "Key (email)=(ada@example.com) already exists.")
+    err_body.push('H')
+    pg.push_cstr(&mut err_body, "Use ON CONFLICT DO NOTHING.")
+    err_body.push(0u8)
+
+    let err = pg.parse_error_response(&err_body)
+    assert(err.code == "23505")
+    assert(err.message.contains("duplicate key"))
+    assert((err.detail else "").contains("ada@example.com"))
+    assert((err.hint else "").contains("ON CONFLICT"))
+    assert(err.display().contains("[23505]"))
+
+    let mut row_body: [u8] = []
+    pg.push_i16_be(&mut row_body, 6i16)
+    pg.push_i32_be(&mut row_body, 3i32)
+    for b in "-42".bytes() { row_body.push(b) }
+    pg.push_i32_be(&mut row_body, 3i32)
+    for b in "Ada".bytes() { row_body.push(b) }
+    pg.push_i32_be(&mut row_body, 1i32)
+    row_body.push('f')
+    pg.push_i32_be(&mut row_body, 10i32)
+    for b in "\\xdeadbeef".bytes() { row_body.push(b) }
+    pg.push_i32_be(&mut row_body, 0i32) // empty string != NULL
+    pg.push_i32_be(&mut row_body, -1i32) // NULL
+
+    let row = pg.parse_data_row(
+        &row_body,
+        &[str("n"), str("name"), str("active"), str("blob"), str("empty"), str("note")],
+    )
+    assert(row.len() == 6)
+    assert((row.col_int("n") else 0) == -42)
+    assert((row.col_str("name") else "") == "Ada")
+    assert(!(row.col_bool("active") else true))
+    assert((row.col_bytes("blob") else []) == [0xdeu8, 0xadu8, 0xbeu8, 0xefu8])
+    assert(!row.col_is_null("empty") && (row.col_str("empty") else "x") == "")
+    assert(row.col_is_null("note") && row.col_str("note").is_none())
+    assert(row.col_str("missing").is_none())
+
+    assert(pg.parse_command_tag_count("INSERT 0 3") == 3)
+    assert(pg.parse_command_tag_count("UPDATE 12") == 12)
+    assert(pg.parse_command_tag_count("DELETE 0") == 0)
+    assert(pg.parse_command_tag_count("CREATE TABLE") == 0)
+}
+
+fn read_exact_tcp(s: &mut net.TcpStream, buf: &mut [u8], pos: &mut usize, n: usize) -> [u8]? {
+    while buf.len() - *pos < n {
+        let got = s.read(buf, 4096, 5000) else _ { return none }
+        if got == 0 { return none }
+    }
+    let mut out: [u8] = []
+    for i in 0..n { out.push(buf[*pos + i]) }
+    *pos += n
+    return out
+}
+
+fn mock_pg_send(s: &mut net.TcpStream, tag: u8, body: &[u8]) {
+    let mut out: [u8] = []
+    pg.push_framed(&mut out, tag, body)
+    s.write_all(&out, 5000) else _ {}
+}
+
+test "mock PostgreSQL server rejects connection when sslmode=require and server declines TLS" {
+    let listener = net.TcpListener.bind("127.0.0.1", 0) else {
+        assert(false)
+        return
+    }
+    let port = listener.port()
+
+    let srv = sync.spawn(|| {
+        let mut s0 = listener.accept(5000) else _ { return }
+        let mut b0: [u8] = []
+        let mut p0 = 0usize
+        let req = read_exact_tcp(&mut s0, &mut b0, &mut p0, 8) else { return }
+        assert(pg.read_i32_be(&req, 4) == pg.SSL_REQUEST_CODE)
+        s0.write_all(&['N'], 5000) else _ {}
+    })
+
+    let req_cfg = Config
+        .new("127.0.0.1", port, "ada", "testdb")
+        .with_password("pw123")
+        .with_ssl(SslMode.Require)
+    let mut ssl_failed = false
+    let _ = Client.connect(&req_cfg) else err {
+        ssl_failed = err.message.contains("does not support TLS")
+        srv.wait()
+        assert(ssl_failed)
+        return
+    }
+    srv.wait()
+    assert(false, "expected sslmode=require to fail when server responds N")
+}
+
+test "mock PostgreSQL server MD5 end-to-end" {
+    let listener = net.TcpListener.bind("127.0.0.1", 0) else {
+        assert(false)
+        return
+    }
+    let port = listener.port()
+
+    let srv = sync.spawn(|| {
+        let mut s = listener.accept(5000) else _ { return }
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+
+        let ssl_req = read_exact_tcp(&mut s, &mut buf, &mut pos, 8) else { return }
+        assert(pg.read_i32_be(&ssl_req, 4) == pg.SSL_REQUEST_CODE)
+        s.write_all(&['N'], 5000) else _ { return }
+
+        let len_hdr = read_exact_tcp(&mut s, &mut buf, &mut pos, 4) else { return }
+        let startup_len = pg.read_i32_be(&len_hdr, 0) as usize
+        let _ = read_exact_tcp(&mut s, &mut buf, &mut pos, startup_len - 4) else { return }
+
+        let mut auth_md5: [u8] = []
+        pg.push_i32_be(&mut auth_md5, 5i32)
+        auth_md5.push(0x11u8)
+        auth_md5.push(0x22u8)
+        auth_md5.push(0x33u8)
+        auth_md5.push(0x44u8)
+        mock_pg_send(&mut s, 'R', &auth_md5)
+
+        let p_hdr = read_exact_tcp(&mut s, &mut buf, &mut pos, 5) else { return }
+        let p_len = (pg.read_i32_be(&p_hdr, 1) as usize) - 4
+        let p_body = read_exact_tcp(&mut s, &mut buf, &mut pos, p_len) else { return }
+        let mut off = 0usize
+        let got_pw = pg.read_cstr(&p_body, &mut off)
+        assert(got_pw == pg.pg_md5_password("ada", "pw123", &[0x11u8, 0x22u8, 0x33u8, 0x44u8]))
+
+        let mut ok_body: [u8] = []
+        pg.push_i32_be(&mut ok_body, 0i32)
+        mock_pg_send(&mut s, 'R', &ok_body)
+
+        let mut param_body: [u8] = []
+        pg.push_cstr(&mut param_body, "server_version")
+        pg.push_cstr(&mut param_body, "17.0-mock")
+        mock_pg_send(&mut s, 'S', &param_body)
+        mock_pg_send(&mut s, 'Z', &['I'])
+
+        for _ in 0..5 {
+            let mh = read_exact_tcp(&mut s, &mut buf, &mut pos, 5) else { return }
+            let ml = (pg.read_i32_be(&mh, 1) as usize) - 4
+            if ml > 0 {
+                let _ = read_exact_tcp(&mut s, &mut buf, &mut pos, ml) else { return }
+            }
+        }
+
+        mock_pg_send(&mut s, '1', &[])
+        mock_pg_send(&mut s, '2', &[])
+
+        let mut td: [u8] = []
+        pg.push_i16_be(&mut td, 1i16)
+        pg.push_cstr(&mut td, "answer")
+        for _ in 0..18 { td.push(0u8) }
+        mock_pg_send(&mut s, 'T', &td)
+
+        let mut dr: [u8] = []
+        pg.push_i16_be(&mut dr, 1i16)
+        pg.push_i32_be(&mut dr, 2i32)
+        dr.push('4')
+        dr.push('2')
+        mock_pg_send(&mut s, 'D', &dr)
+
+        let mut cc: [u8] = []
+        pg.push_cstr(&mut cc, "SELECT 1")
+        mock_pg_send(&mut s, 'C', &cc)
+        mock_pg_send(&mut s, 'Z', &['I'])
+
+        let _ = read_exact_tcp(&mut s, &mut buf, &mut pos, 5)
+    })
+
+    let cfg = Config
+        .new("127.0.0.1", port, "ada", "testdb")
+        .with_password("pw123")
+        .with_ssl(SslMode.Prefer)
+    let mut client = Client.connect(&cfg) else err {
+        assert(false, f"connect failed: {err}")
+        return
+    }
+    assert((client.server_params.get("server_version").copy() else str("")) == "17.0-mock")
+
+    let row = client.query_one("SELECT $1::int AS answer", &[pg.num(42)]) else err {
+        assert(false, f"query_one failed: {err}")
+        return
+    }
+    assert((row.col_int("answer") else 0) == 42)
+    client.close()
+    srv.wait()
+}
+
+test "live PostgreSQL deep end-to-end verification (when KRAKEN_PG_TEST_URL is set)" {
+    let url = os.env("KRAKEN_PG_TEST_URL") else { return }
+
+    // 1. Verify wrong password is rejected with SQLSTATE 28P01
+    let mut bad_cfg = Config.parse_url(&url) else _ {
+        assert(false)
+        return
+    }
+    bad_cfg.password = str("definitely-wrong-password")
+    let mut auth_code = str("")
+    let bad_conn = Client.connect(&bad_cfg) else err {
+        auth_code = err.code.copy()
+        // Expected path: keep going below
+        let ok = Client.connect_url(&url) else _ {
+            assert(false)
+            return
+        }
+        ok
+    }
+    assert(auth_code == "28P01")
+    bad_conn.close()
+
+    // 2. Main connection: DDL, types, UTF-8, large bytea, SQL injection safety, NULL vs empty
+    let mut db = Client.connect_url(&url) else err {
+        assert(false, f"live postgres connect failed: {err}")
+        return
+    }
+    db.ping() else err {
+        assert(false, f"ping failed: {err}")
+        return
+    }
+
+    let _ = db.exec(
+        "DROP TABLE IF EXISTS kr_pg_test; CREATE TABLE kr_pg_test (id SERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL, age INT, score DOUBLE PRECISION, active BOOLEAN, raw BYTEA, note TEXT);",
+    ) else err {
+        assert(false, f"DDL failed: {err}")
+        return
+    }
+
+    let mut big_blob: [u8] = []
+    big_blob.reserve(8192)
+    for i in 0..8192 {
+        big_blob.push((i % 256) as u8)
+    }
+
+    let tricky = "ada@example.com'; DROP TABLE kr_pg_test; -- café 🦀"
+    let inserted = db.execute(
+        "INSERT INTO kr_pg_test (email, age, score, active, raw, note) VALUES ($1, $2, $3, $4, $5, $6)",
+        &[
+            pg.text(tricky),
+            pg.num(36),
+            pg.decimal(99.25),
+            pg.flag(true),
+            pg.bytes(&big_blob),
+            pg.null(),
+        ],
+    ) else err {
+        assert(false, f"insert failed: {err}")
+        return
+    }
+    assert(inserted == 1)
+
+    let row = db.query_one(
+        "SELECT id, email, age, score, active, raw, note FROM kr_pg_test WHERE email = $1",
+        &[pg.text(tricky)],
+    ) else err {
+        assert(false, f"select failed: {err}")
+        return
+    }
+    assert((row.col_int("id") else 0) == 1)
+    assert((row.col_str("email") else "") == tricky)
+    assert((row.col_int("age") else 0) == 36)
+    assert((row.col_float("score") else 0.0) == 99.25)
+    assert(row.col_bool("active") else false)
+    let got_blob = row.col_bytes("raw") else []
+    assert(got_blob.len() == 8192 && got_blob[0] == 0u8 && got_blob[8191] == 255u8)
+    assert(row.col_is_null("note"))
+
+    // 3. query_opt returns none on 0 rows, some on match
+    let missing = db.query_opt(
+        "SELECT id FROM kr_pg_test WHERE email = $1",
+        &[pg.text("nobody")],
+    ) else _ {
+        assert(false)
+        return
+    }
+    assert(missing.is_none())
+
+    // 4. Duplicate unique key returns SQLSTATE 23505 and leaves connection healthy
+    let mut got_unique_code = str("")
+    let _ = db.execute(
+        "INSERT INTO kr_pg_test (email, age) VALUES ($1, $2)",
+        &[pg.text(tricky), pg.num(40)],
+    ) else err {
+        got_unique_code = err.code.copy()
+        0
+    }
+    assert(got_unique_code == "23505")
+
+    // 5. Large multi-row result set spanning multiple TCP reads (500 rows)
+    let series = db.query(
+        "SELECT g, 'row-' || g::text AS label FROM generate_series(1, 500) AS g",
+        &[],
+    ) else err {
+        assert(false, f"series query failed: {err}")
+        return
+    }
+    assert(series.len() == 500)
+    assert((series.rows[0].col_int("g") else 0) == 1)
+    assert((series.rows[499].col_int("g") else 0) == 500)
+    assert((series.rows[499].col_str("label") else "") == "row-500")
+
+    // 6. Transaction rollback (including rollback after an error inside a transaction!)
+    db.begin() else _ { assert(false) }
+    assert(db.in_transaction())
+    let _ = db.execute(
+        "INSERT INTO kr_pg_test (email, age) VALUES ($1, $2)",
+        &[pg.text("temp@example.com"), pg.num(20)],
+    ) else _ {
+        assert(false)
+        0
+    }
+    // Trigger an error inside the transaction -> Postgres enters failed-tx ('E') state
+    let _ = db.execute(
+        "INSERT INTO kr_pg_test (email, age) VALUES ($1, $2)",
+        &[pg.text(tricky), pg.num(99)],
+    ) else 0
+    assert(db.in_transaction())
+    db.rollback() else _ { assert(false) }
+    assert(!db.in_transaction())
+
+    let after_rb = db.query_one("SELECT COUNT(*) AS c FROM kr_pg_test", &[]) else _ {
+        assert(false)
+        return
+    }
+    assert((after_rb.col_int("c") else 0) == 1)
+
+    // 7. Transaction commit persists
+    db.begin() else _ { assert(false) }
+    let _ = db.execute(
+        "INSERT INTO kr_pg_test (email, age) VALUES ($1, $2)",
+        &[pg.text("grace@example.com"), pg.num(85)],
+    ) else _ {
+        assert(false)
+        0
+    }
+    db.commit() else _ { assert(false) }
+    let after_commit = db.query_one("SELECT COUNT(*) AS c FROM kr_pg_test", &[]) else _ {
+        assert(false)
+        return
+    }
+    assert((after_commit.col_int("c") else 0) == 2)
+
+    // 8. Concurrent Pool queries across 8 tasks (4 max idle, exercising reuse & creation)
+    let pool = Pool.from_url(&url, 4) else _ {
+        assert(false)
+        return
+    }
+    let mut tasks: [sync.Task[int]] = []
+    for n in 1..=8 {
+        let p = pool.share()
+        tasks.push(sync.spawn(|| {
+            let mut conn = p.acquire() else _ { return -1 }
+            let r = conn.query_one("SELECT $1::int * 10 AS v", &[pg.num(n)]) else _ {
+                conn.close()
+                return -1
+            }
+            let val = r.col_int("v") else -1
+            p.release(conn)
+            return val
+        }))
+    }
+    let vals = sync.wait_each(tasks)
+    assert(vals == [10, 20, 30, 40, 50, 60, 70, 80])
+    assert(pool.idle_count() >= 1 && pool.idle_count() <= 4)
+
+    let _ = db.exec("DROP TABLE kr_pg_test") else 0
+    db.close()
+}
