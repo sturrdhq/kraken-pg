@@ -3,12 +3,14 @@ import { decode_base64, encode_base64 } from "std/encoding"
 import "std/hash"
 import "std/os"
 
+/// Client-first SCRAM-SHA-256 handshake state produced by `scram_start`.
 pub struct ScramFirst {
     pub client_nonce: str
     pub client_first_bare: str
     pub message: str
 }
 
+/// Client-final SCRAM-SHA-256 response and expected server signature produced by `scram_finish`.
 pub struct ScramFinal {
     pub message: str
     pub expected_server_sig: [u8; 32]

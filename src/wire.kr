@@ -1,20 +1,26 @@
 // PostgreSQL v3.0 wire protocol binary encoding and decoding helpers.
 
+/// PostgreSQL wire protocol version 3.0 identifier (`(3 << 16) | 0`).
 pub const PROTOCOL_V3: i32 = 196608i32
+/// Startup request code sent to initiate TLS negotiation (`SSLRequest`).
 pub const SSL_REQUEST_CODE: i32 = 80877103i32
+/// Out-of-band request code sent to cancel an active backend query (`CancelRequest`).
 pub const CANCEL_REQUEST_CODE: i32 = 80877102i32
 
+/// Decoded PostgreSQL v3.0 backend message frame holding its 1-byte `tag` and payload `body`.
 pub struct WireMessage {
     pub tag: u8
     pub body: [u8]
 }
 
+/// Appends a signed 16-bit integer to `out` in big-endian byte order.
 pub fn push_i16_be(out: &mut [u8], val: i16) {
     let u = val as u16
     out.push(((u >> 8u16) & 0xffu16) as u8)
     out.push((u & 0xffu16) as u8)
 }
 
+/// Appends a signed 32-bit integer to `out` in big-endian byte order.
 pub fn push_i32_be(out: &mut [u8], val: i32) {
     let u = val as u32
     out.push(((u >> 24u32) & 0xffu32) as u8)
@@ -23,11 +29,13 @@ pub fn push_i32_be(out: &mut [u8], val: i32) {
     out.push((u & 0xffu32) as u8)
 }
 
+/// Reads a big-endian signed 16-bit integer from `data` starting at byte offset `off`.
 pub fn read_i16_be(data: &[u8], off: usize) -> i16 {
     let u = ((data[off] as u16) << 8u16) | (data[off + 1] as u16)
     return u as i16
 }
 
+/// Reads a big-endian signed 32-bit integer from `data` starting at byte offset `off`.
 pub fn read_i32_be(data: &[u8], off: usize) -> i32 {
     let u = ((data[off] as u32) << 24u32) |
         ((data[off + 1] as u32) << 16u32) |
@@ -36,6 +44,7 @@ pub fn read_i32_be(data: &[u8], off: usize) -> i32 {
     return u as i32
 }
 
+/// Appends UTF-8 `text` followed by a NUL terminator byte (`0x00`) to `out`.
 pub fn push_cstr(out: &mut [u8], text: &str) {
     for b in text.bytes() {
         out.push(b)
@@ -43,6 +52,7 @@ pub fn push_cstr(out: &mut [u8], text: &str) {
     out.push(0u8)
 }
 
+/// Appends a tagged PostgreSQL v3.0 frontend message (`tag`, 4-byte inclusive length, `body`) to `out`.
 pub fn push_framed(out: &mut [u8], tag: u8, body: &[u8]) {
     out.push(tag)
     push_i32_be(out, (body.len() + 4) as i32)
@@ -51,6 +61,7 @@ pub fn push_framed(out: &mut [u8], tag: u8, body: &[u8]) {
     }
 }
 
+/// Encodes the 8-byte `SSLRequest` packet sent before TLS upgrade.
 pub fn encode_ssl_request() -> [u8] {
     let mut out: [u8] = []
     push_i32_be(&mut out, 8i32)
@@ -58,6 +69,7 @@ pub fn encode_ssl_request() -> [u8] {
     return out
 }
 
+/// Encodes the 16-byte `CancelRequest` packet for backend process `pid` and cancel key `secret`.
 pub fn encode_cancel_request(pid: i32, secret: i32) -> [u8] {
     let mut out: [u8] = []
     push_i32_be(&mut out, 16i32)
@@ -67,6 +79,7 @@ pub fn encode_cancel_request(pid: i32, secret: i32) -> [u8] {
     return out
 }
 
+/// Encodes a PostgreSQL v3.0 `StartupMessage` with `user`, `database`, UTF-8 encoding, and optional `app_name`.
 pub fn encode_startup(user: &str, database: &str, app_name: &str) -> [u8] {
     let mut body: [u8] = []
     push_i32_be(&mut body, PROTOCOL_V3)
@@ -88,6 +101,7 @@ pub fn encode_startup(user: &str, database: &str, app_name: &str) -> [u8] {
     return out
 }
 
+/// Encodes a `PasswordMessage` (`'p'`) containing a cleartext or MD5-hashed password string.
 pub fn encode_password_message(password_text: &str) -> [u8] {
     let mut body: [u8] = []
     push_cstr(&mut body, password_text)
@@ -96,6 +110,7 @@ pub fn encode_password_message(password_text: &str) -> [u8] {
     return out
 }
 
+/// Encodes a `SASLInitialResponse` (`'p'`) naming `mechanism` and carrying `initial_data`.
 pub fn encode_sasl_initial(mechanism: &str, initial_data: &str) -> [u8] {
     let mut body: [u8] = []
     push_cstr(&mut body, mechanism)
@@ -106,6 +121,7 @@ pub fn encode_sasl_initial(mechanism: &str, initial_data: &str) -> [u8] {
     return out
 }
 
+/// Encodes a `SASLResponse` (`'p'`) carrying the client-final SASL message bytes.
 pub fn encode_sasl_response(data: &str) -> [u8] {
     let mut body: [u8] = []
     for b in data.bytes() { body.push(b) }
@@ -114,6 +130,7 @@ pub fn encode_sasl_response(data: &str) -> [u8] {
     return out
 }
 
+/// Encodes a Simple Query (`'Q'`) message containing `sql`.
 pub fn encode_simple_query(sql: &str) -> [u8] {
     let mut body: [u8] = []
     push_cstr(&mut body, sql)
@@ -122,6 +139,7 @@ pub fn encode_simple_query(sql: &str) -> [u8] {
     return out
 }
 
+/// Appends a `Parse` (`'P'`) message for statement `stmt_name` and query `sql` to `out`.
 pub fn push_parse(out: &mut [u8], stmt_name: &str, sql: &str) {
     let mut body: [u8] = []
     push_cstr(&mut body, stmt_name)
@@ -130,6 +148,7 @@ pub fn push_parse(out: &mut [u8], stmt_name: &str, sql: &str) {
     push_framed(out, 'P', &body)
 }
 
+/// Appends a `Bind` (`'B'`) message binding text-encoded `params` from `stmt_name` into `portal_name`.
 pub fn push_bind(out: &mut [u8], portal_name: &str, stmt_name: &str, params: &[Param]) {
     let mut body: [u8] = []
     push_cstr(&mut body, portal_name)
@@ -148,18 +167,21 @@ pub fn push_bind(out: &mut [u8], portal_name: &str, stmt_name: &str, params: &[P
     push_framed(out, 'B', &body)
 }
 
+/// Appends a `Describe` (`'D'`, target `'S'`) message requesting metadata for prepared statement `stmt_name`.
 pub fn push_describe_statement(out: &mut [u8], stmt_name: &str) {
     let mut body: [u8] = ['S']
     push_cstr(&mut body, stmt_name)
     push_framed(out, 'D', &body)
 }
 
+/// Appends a `Describe` (`'D'`, target `'P'`) message requesting row metadata for portal `portal_name`.
 pub fn push_describe_portal(out: &mut [u8], portal_name: &str) {
     let mut body: [u8] = ['P']
     push_cstr(&mut body, portal_name)
     push_framed(out, 'D', &body)
 }
 
+/// Appends an `Execute` (`'E'`) message for `portal_name` with row limit `max_rows` (`0` means unlimited).
 pub fn push_execute(out: &mut [u8], portal_name: &str, max_rows: i32) {
     let mut body: [u8] = []
     push_cstr(&mut body, portal_name)
@@ -167,12 +189,14 @@ pub fn push_execute(out: &mut [u8], portal_name: &str, max_rows: i32) {
     push_framed(out, 'E', &body)
 }
 
+/// Appends a `Close` (`'C'`, target `'S'`) message to deallocate prepared statement `stmt_name`.
 pub fn push_close_statement(out: &mut [u8], stmt_name: &str) {
     let mut body: [u8] = ['S']
     push_cstr(&mut body, stmt_name)
     push_framed(out, 'C', &body)
 }
 
+/// Appends a `Sync` (`'S'`) message to conclude an Extended Query sequence.
 pub fn push_sync(out: &mut [u8]) {
     push_framed(out, 'S', &[])
 }
@@ -228,6 +252,7 @@ pub fn encode_batch(items: &[BatchItem]) -> [u8] {
     return out
 }
 
+/// Encodes a `CopyData` (`'d'`) frame carrying a chunk of COPY input bytes.
 pub fn encode_copy_data(chunk: &[u8]) -> [u8] {
     let mut out: [u8] = []
     out.reserve(chunk.len() + 5)
@@ -235,12 +260,14 @@ pub fn encode_copy_data(chunk: &[u8]) -> [u8] {
     return out
 }
 
+/// Encodes a `CopyDone` (`'c'`) frame signaling the end of a COPY stream.
 pub fn encode_copy_done() -> [u8] {
     let mut out: [u8] = []
     push_framed(&mut out, 'c', &[])
     return out
 }
 
+/// Encodes a `CopyFail` (`'f'`) frame aborting an in-progress COPY IN stream with `reason`.
 pub fn encode_copy_fail(reason: &str) -> [u8] {
     let mut body: [u8] = []
     push_cstr(&mut body, reason)
@@ -249,12 +276,14 @@ pub fn encode_copy_fail(reason: &str) -> [u8] {
     return out
 }
 
+/// Encodes a `Terminate` (`'X'`) frame to close a PostgreSQL session cleanly.
 pub fn encode_terminate() -> [u8] {
     let mut out: [u8] = []
     push_framed(&mut out, 'X', &[])
     return out
 }
 
+/// Reads a NUL-terminated UTF-8 string from `data` starting at `*off` and advances `*off` past the NUL byte.
 pub fn read_cstr(data: &[u8], off: &mut usize) -> str {
     let start = *off
     let mut end = start
@@ -272,6 +301,7 @@ pub fn read_cstr(data: &[u8], off: &mut usize) -> str {
     return (raw.text() else "").copy()
 }
 
+/// Parses an `ErrorResponse` (`'E'`) message body into a structured `PgError`.
 pub fn parse_error_response(body: &[u8]) -> PgError {
     let mut severity = str("ERROR")
     let mut code = str("")
@@ -325,6 +355,7 @@ pub fn parse_error_response(body: &[u8]) -> PgError {
     )
 }
 
+/// Parses a `ParameterDescription` (`'t'`) body into a list of parameter PostgreSQL type OIDs.
 pub fn parse_parameter_description(body: &[u8]) -> [i32] {
     if body.len() < 2 {
         return []
@@ -345,6 +376,7 @@ pub fn parse_parameter_description(body: &[u8]) -> [i32] {
     return oids
 }
 
+/// Parses a `NotificationResponse` (`'A'`) body into a `Notification`.
 pub fn parse_notification_response(body: &[u8]) -> Notification {
     if body.len() < 4 {
         return Notification(backend_pid: 0i32, channel: str(""), payload: str(""))
@@ -356,6 +388,7 @@ pub fn parse_notification_response(body: &[u8]) -> Notification {
     return Notification(backend_pid: pid, channel: channel, payload: payload)
 }
 
+/// Parses a `RowDescription` (`'T'`) body into column name and type OID metadata.
 pub fn parse_row_description(body: &[u8]) -> [Column] {
     if body.len() < 2 {
         return []
@@ -382,10 +415,12 @@ pub fn parse_row_description(body: &[u8]) -> [Column] {
     return cols
 }
 
+/// Parses a `DataRow` (`'D'`) body using `col_names` without type OIDs.
 pub fn parse_data_row(body: &[u8], col_names: &[str]) -> Row {
     return parse_data_row_typed(body, col_names, &[])
 }
 
+/// Parses a `DataRow` (`'D'`) body into a `Row` with column names and PostgreSQL type OIDs.
 pub fn parse_data_row_typed(body: &[u8], col_names: &[str], col_oids: &[i32]) -> Row {
     let mut values: [str?] = []
     if body.len() < 2 {

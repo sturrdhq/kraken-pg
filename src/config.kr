@@ -8,6 +8,23 @@ pub enum SslMode {
 }
 
 /// Connection configuration for a PostgreSQL server.
+///
+/// Build a configuration from scratch with `Config.new` and chain modifier methods,
+/// or parse a standard connection string with `Config.parse_url`.
+///
+/// ```kraken
+/// import "pg"
+///
+/// fn connect_tls(ca_pem: &str) -> pg.Client fails pg.PgError {
+///     let cfg = pg.Config.new("db.example.com", 5432u16, "app", "prod")
+///         .with_password("secret")
+///         .with_ssl(pg.SslMode.Require)
+///         .with_ca_pem(ca_pem)
+///         .with_timeout(5000)
+///         .with_app_name("billing-service")
+///     return try pg.Client.connect(&cfg)
+/// }
+/// ```
 pub struct Config {
     pub host: str
     pub port: u16
@@ -19,6 +36,7 @@ pub struct Config {
     pub timeout_ms: int
     pub application_name: str
 
+    /// Creates a `Config` with `SslMode.Prefer`, a 10-second timeout, and no password.
     pub fn new(host: &str, port: u16, user: &str, database: &str) -> Config {
         return Config(
             host: host.copy(),
@@ -33,12 +51,14 @@ pub struct Config {
         )
     }
 
+    /// Sets the password used for SCRAM-SHA-256, MD5, or cleartext authentication.
     pub fn with_password(self, password: &str) -> Config {
         let mut next = self
         next.password = password.copy()
         return next
     }
 
+    /// Sets the TLS negotiation mode (`Disable`, `Prefer`, or `Require`).
     pub fn with_ssl(self, mode: SslMode) -> Config {
         let mut next = self
         next.ssl_mode = mode
@@ -52,20 +72,35 @@ pub struct Config {
         return next
     }
 
+    /// Sets the connect, read, and write timeout in milliseconds.
     pub fn with_timeout(self, ms: int) -> Config {
         let mut next = self
         next.timeout_ms = ms
         return next
     }
 
+    /// Sets the PostgreSQL `application_name` session parameter reported in `pg_stat_activity`.
     pub fn with_app_name(self, name: &str) -> Config {
         let mut next = self
         next.application_name = name.copy()
         return next
     }
 
-    /// Parses `postgres://user[:pass]@host[:port][/database][?sslmode=disable|prefer|require&connect_timeout=10]`
-    /// (also accepts `postgresql://`).
+    /// Parses a `postgres://` or `postgresql://` connection URL into a `Config`.
+    ///
+    /// Supports percent-encoded credentials and database names, plus query parameters
+    /// `sslmode` (`disable`, `prefer`, `allow`, `require`, `verify-ca`, `verify-full`),
+    /// `connect_timeout` (seconds), and `application_name`.
+    ///
+    /// ```kraken
+    /// import "pg"
+    ///
+    /// fn parse_example() -> pg.Config fails str {
+    ///     return try pg.Config.parse_url(
+    ///         "postgres://ada:secret@127.0.0.1:5432/mydb?sslmode=require&connect_timeout=10",
+    ///     )
+    /// }
+    /// ```
     pub fn parse_url(url: &str) -> Config fails str {
         let s = url.trim()
         let mut rest: &str = ""

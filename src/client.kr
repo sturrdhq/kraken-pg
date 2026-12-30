@@ -37,6 +37,18 @@ struct NegotiatedTransport {
 
 /// Out-of-band handle that cancels a currently running query on the associated PostgreSQL backend.
 /// Safe to copy and pass to another task.
+///
+/// ```kraken
+/// import "pg"
+///
+/// fn make_cancel(db: &pg.Client) -> pg.CancelToken {
+///     return db.cancel_token()
+/// }
+///
+/// fn stop_query(tok: &pg.CancelToken) fails pg.PgError {
+///     try tok.cancel()
+/// }
+/// ```
 pub struct CancelToken {
     pub host: str
     pub port: u16
@@ -62,6 +74,22 @@ pub struct CancelToken {
 /// A live PostgreSQL v3.0 client connection supporting plain TCP and `SSLRequest` TLS upgrade,
 /// SCRAM-SHA-256 / MD5 / cleartext / trust auth, prepared statements, pipelined batches,
 /// transactions with savepoints, `LISTEN`/`NOTIFY`, `COPY IN`/`COPY OUT`, and query cancellation.
+///
+/// ```kraken
+/// import "pg"
+///
+/// struct User {
+///     id: int
+///     name: str
+/// }
+///
+/// fn example() fails pg.PgError {
+///     let mut db = try pg.connect("postgres://postgres:secret@127.0.0.1:5432/mydb")
+///     let _ = try db.run("INSERT INTO users (name) VALUES ($1)", &[pg.val("Ada")])
+///     let users: [User] = try db.query_as("SELECT id, name FROM users", &[])
+///     print(users.len())
+/// }
+/// ```
 pub struct Client {
     io: Transport
     buf: [u8]
@@ -206,6 +234,19 @@ pub struct Client {
     }
 
     /// Queries rows and decodes every row directly into struct `T`.
+    ///
+    /// ```kraken
+    /// import "pg"
+    ///
+    /// struct Account {
+    ///     id: int
+    ///     email: str
+    /// }
+    ///
+    /// fn active_accounts(db: &mut pg.Client) -> [Account] fails pg.PgError {
+    ///     return try db.query_as("SELECT id, email FROM accounts WHERE active = $1", &[pg.val(true)])
+    /// }
+    /// ```
     pub fn query_as[T](&mut self, sql: &str, params: &[Param]) -> [T] fails PgError {
         let res = try self.query(sql, params)
         return try res.decode()
@@ -266,6 +307,19 @@ pub struct Client {
     }
 
     /// Creates a named server-side prepared statement and fetches its parameter and column metadata.
+    ///
+    /// ```kraken
+    /// import "pg"
+    ///
+    /// fn lookup_many(db: &mut pg.Client, ids: &[int]) fails pg.PgError {
+    ///     let stmt = try db.prepare("find_user", "SELECT name FROM users WHERE id = $1")
+    ///     for id in ids {
+    ///         let res = try db.query_prepared(&stmt, &[pg.val(id)])
+    ///         print(res.len())
+    ///     }
+    ///     try db.deallocate(&stmt)
+    /// }
+    /// ```
     pub fn prepare(&mut self, name: &str, sql: &str) -> Statement fails PgError {
         let wire = encode_prepare(name, sql)
         try self.send_raw(&wire)
@@ -319,24 +373,39 @@ pub struct Client {
         return try self.read_batch_results(batch.len())
     }
 
+    /// Starts a transaction with `BEGIN`.
     pub fn begin(&mut self) fails PgError {
         let _ = try self.exec("BEGIN")
     }
 
+    /// Starts a transaction with custom isolation level and access mode options.
     pub fn begin_with(&mut self, opts: &TxOptions) fails PgError {
         let sql = opts.to_begin_sql()
         let _ = try self.exec(&sql)
     }
 
+    /// Commits the current transaction with `COMMIT`.
     pub fn commit(&mut self) fails PgError {
         let _ = try self.exec("COMMIT")
     }
 
+    /// Aborts the current transaction with `ROLLBACK`.
     pub fn rollback(&mut self) fails PgError {
         let _ = try self.exec("ROLLBACK")
     }
 
     /// Runs `body` inside a transaction, committing on success or rolling back automatically on error.
+    ///
+    /// ```kraken
+    /// import "pg"
+    ///
+    /// fn transfer(db: &mut pg.Client, from_id: int, to_id: int, amount: int) fails pg.PgError {
+    ///     try db.tx(|tx| {
+    ///         let _ = try tx.run("UPDATE accounts SET balance = balance - $1 WHERE id = $2", &[pg.val(amount), pg.val(from_id)])
+    ///         let _ = try tx.run("UPDATE accounts SET balance = balance + $1 WHERE id = $2", &[pg.val(amount), pg.val(to_id)])
+    ///     })
+    /// }
+    /// ```
     pub fn tx[T](
         &mut self,
         body: &mut fn(&mut Client) -> T fails PgError,
@@ -350,22 +419,37 @@ pub struct Client {
         return out
     }
 
+    /// Creates a named savepoint inside the active transaction (`SAVEPOINT <name>`).
     pub fn savepoint(&mut self, name: &str) fails PgError {
         let ident = try validate_identifier(name)
         let _ = try self.exec(&f"SAVEPOINT {ident}")
     }
 
+    /// Releases a previously created savepoint (`RELEASE SAVEPOINT <name>`).
     pub fn release_savepoint(&mut self, name: &str) fails PgError {
         let ident = try validate_identifier(name)
         let _ = try self.exec(&f"RELEASE SAVEPOINT {ident}")
     }
 
+    /// Rolls back work performed after `name` without aborting the outer transaction (`ROLLBACK TO SAVEPOINT <name>`).
     pub fn rollback_to(&mut self, name: &str) fails PgError {
         let ident = try validate_identifier(name)
         let _ = try self.exec(&f"ROLLBACK TO SAVEPOINT {ident}")
     }
 
     /// Subscribes this connection to asynchronous `NOTIFY` messages on `channel`.
+    ///
+    /// ```kraken
+    /// import "pg"
+    ///
+    /// fn listen_once(db: &mut pg.Client) fails pg.PgError {
+    ///     try db.listen("jobs")
+    ///     try db.notify("jobs", "sync-users")
+    ///     if let note = try db.wait_notification(2000) {
+    ///         print(note.channel, note.payload)
+    ///     }
+    /// }
+    /// ```
     pub fn listen(&mut self, channel: &str) fails PgError {
         let ident = try validate_identifier(channel)
         let _ = try self.exec(&f"LISTEN {ident}")
@@ -401,6 +485,7 @@ pub struct Client {
         return out
     }
 
+    /// Returns `true` when one or more asynchronous notifications are buffered locally.
     pub fn has_notifications(&self) -> bool {
         return !self.notifications.is_empty()
     }
@@ -451,6 +536,15 @@ pub struct Client {
     }
 
     /// Streams `data` into PostgreSQL using `COPY ... FROM STDIN` and returns the inserted row count.
+    ///
+    /// ```kraken
+    /// import "pg"
+    ///
+    /// fn load_csv(db: &mut pg.Client) -> int fails pg.PgError {
+    ///     let payload = "Ada,36\nGrace,85\n"
+    ///     return try db.copy_in("COPY users (name, age) FROM STDIN WITH (FORMAT csv)", payload.bytes())
+    /// }
+    /// ```
     pub fn copy_in(&mut self, sql: &str, data: &[u8]) -> int fails PgError {
         let wire = encode_simple_query(sql)
         try self.send_raw(&wire)
@@ -976,10 +1070,25 @@ enum AcquireStep {
 }
 
 /// Thread- and task-safe connection pool for sharing PostgreSQL connections across tasks.
+///
+/// Use `Pool.with_conn` for automatic checkout and release, or `Pool.share` to pass
+/// handles to worker tasks.
+///
+/// ```kraken
+/// import "pg"
+///
+/// fn query_pooled() -> int fails pg.PgError {
+///     let p = try pg.pool("postgres://postgres:secret@127.0.0.1:5432/mydb")
+///     let count = try p.with_conn(|db| try db.int("SELECT COUNT(*) FROM users", &[]))
+///     p.close_all()
+///     return count
+/// }
+/// ```
 pub struct Pool {
     config: Config
     inner: Mutex[PoolInner]
 
+    /// Creates a pool from `config` keeping up to `max_idle` idle connections (at least 1).
     pub fn new(config: Config, max_idle: int) -> Pool {
         let cap = max_idle.max(1) as usize
         return Pool(
@@ -997,6 +1106,7 @@ pub struct Pool {
         )
     }
 
+    /// Creates a pool from `config` using explicit `PoolConfig` limits, timeout, and health checks.
     pub fn with_config(config: Config, pool_cfg: PoolConfig) -> Pool {
         let max_idle = pool_cfg.max_idle.max(0) as usize
         let max_open = pool_cfg.max_open > 0 ? pool_cfg.max_open as usize : 0usize
@@ -1015,11 +1125,13 @@ pub struct Pool {
         )
     }
 
+    /// Parses `url` and creates a pool keeping up to `max_idle` idle connections.
     pub fn from_url(url: &str, max_idle: int) -> Pool fails PgError {
         let cfg = Config.parse_url(url) else err { fail PgError.local(err) }
         return Pool.new(cfg, max_idle)
     }
 
+    /// Parses `url` and creates a pool with the given `PoolConfig`.
     pub fn from_url_with_config(url: &str, pool_cfg: PoolConfig) -> Pool fails PgError {
         let cfg = Config.parse_url(url) else err { fail PgError.local(err) }
         return Pool.with_config(cfg, pool_cfg)
@@ -1121,10 +1233,12 @@ pub struct Pool {
         })
     }
 
+    /// Returns the number of idle connections currently waiting in the pool.
     pub fn idle_count(&self) -> usize {
         return self.inner.with_lock(|p| p.idle.len())
     }
 
+    /// Returns a live `PoolStats` snapshot of active, idle, and configured pool counts.
     pub fn stats(&self) -> PoolStats {
         return self.inner.with_lock(
             |p| PoolStats(
@@ -1153,11 +1267,29 @@ pub struct Pool {
 }
 
 /// Connects to PostgreSQL using a `postgres://` or `postgresql://` URL.
+///
+/// ```kraken
+/// import "pg"
+///
+/// fn open_client() fails pg.PgError {
+///     let mut db = try pg.connect("postgres://postgres:secret@127.0.0.1:5432/mydb")
+///     try db.ping()
+/// }
+/// ```
 pub fn connect(url: &str) -> Client fails PgError {
     return try Client.connect_url(url)
 }
 
 /// Creates a connection pool from a URL with sensible defaults (`max_idle = 8`, `max_open = 16`, health checks on).
+///
+/// ```kraken
+/// import "pg"
+///
+/// fn check_db() -> int fails pg.PgError {
+///     let p = try pg.pool("postgres://postgres:secret@127.0.0.1:5432/mydb")
+///     return try p.with_conn(|db| try db.int("SELECT 1", &[]))
+/// }
+/// ```
 pub fn pool(url: &str) -> Pool fails PgError {
     return try Pool.from_url_with_config(url, PoolConfig.new(8, 16).with_health_check(true))
 }
