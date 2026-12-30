@@ -1,6 +1,6 @@
 # pg
 
-Pure-Kraken PostgreSQL wire-protocol v3.0 client with TLS (`SSLRequest` + custom CA PEM), SCRAM-SHA-256 / MD5 / cleartext / trust authentication, prepared statements, pipelined batches, transactions with savepoints and isolation levels, `LISTEN`/`NOTIFY`, `COPY IN`/`COPY OUT`, out-of-band query cancellation, typed arrays/JSONB, and bounded connection pooling.
+Pure-Kraken PostgreSQL wire-protocol v3.0 client with a simple everyday API (`pg.connect`, `pg.val`, struct decoding `query_as`, callback transactions `tx`) and full advanced features (TLS with custom CA PEM, SCRAM-SHA-256 / MD5, prepared statements, pipelined batches, savepoints, `LISTEN`/`NOTIFY`, `COPY IN`/`COPY OUT`, query cancellation, arrays, JSONB, and bounded connection pools).
 
 ## Add to a project
 
@@ -8,45 +8,40 @@ Pure-Kraken PostgreSQL wire-protocol v3.0 client with TLS (`SSLRequest` + custom
 kraken add github.com/sturrdhq/kraken-pg
 ```
 
-## Example
+## Everyday example
 
 ```kraken
 import "pg"
-import { Batch, Client, IsolationLevel, TxOptions } from "pg"
 
-fn main() fails str {
-    let mut db = try Client.connect_url("postgres://postgres:secret@127.0.0.1:5432/mydb?sslmode=prefer")
-    let _ = try db.exec("CREATE TABLE IF NOT EXISTS users (id SERIAL PRIMARY KEY, name TEXT NOT NULL, tags TEXT[])")
+struct User {
+    id: int
+    name: str
+    age: int
+    active: bool
+}
 
-    let stmt = try db.prepare("insert_user", "INSERT INTO users (name, tags) VALUES ($1, $2) RETURNING id")
-    let res = try db.query_prepared(&stmt, &[pg.text("Ada"), pg.text_array(&[str("admin"), str("founder")])])
-    print("inserted id:", res.rows[0].col_int("id") else 0)
-    try db.deallocate(&stmt)
+fn main() fails pg.PgError {
+    let mut db = try pg.connect("postgres://postgres:secret@127.0.0.1:5432/mydb")
+    let _ = try db.exec("CREATE TABLE IF NOT EXISTS users (id SERIAL PRIMARY KEY, name TEXT NOT NULL, age INT, active BOOL)")
 
-    let mut batch = Batch.new()
-    batch.query("SELECT $1::int + $2::int AS sum", &[pg.num(20), pg.num(22)])
-    batch.query("SELECT COUNT(*) AS n FROM users", &[])
-    let results = try db.exec_batch(&batch)
-    print("sum:", results[0].rows[0].col_int("sum") else 0)
+    let _ = try db.run(
+        "INSERT INTO users (name, age, active) VALUES ($1, $2, $3)",
+        &[pg.val("Ada"), pg.val(36), pg.val(true)],
+    )
 
-    try db.begin_with(&TxOptions.new().with_isolation(IsolationLevel.Serializable))
-    try db.savepoint("sp1")
-    try db.rollback_to("sp1")
-    try db.commit()
+    let users: [User] = try db.query_as(
+        "SELECT id, name, age, active FROM users WHERE age >= $1",
+        &[pg.val(18)],
+    )
+    print(users.len(), try db.int("SELECT COUNT(*) FROM users", &[]))
 
-    db.close()
+    try db.tx(|tx| {
+        let _ = try tx.run("UPDATE users SET age = age + 1 WHERE name = $1", &[pg.val("Ada")])
+    })
 }
 ```
 
 ## Features
 
-- Wire protocol v3.0 over plain TCP or `SSLRequest` TLS (`sslmode=disable|prefer|require`, system CA or custom `Config.with_ca_pem`).
-- Authentication: `SCRAM-SHA-256` (RFC 5802 / RFC 7677), `MD5`, `Cleartext`, and `Trust`.
-- Prepared statements (`prepare`, `prepare_auto`, `query_prepared`, `execute_prepared`, `deallocate`) with parameter OID and column metadata.
-- Pipelined batch queries (`Batch` + `exec_batch`) sending multiple statements in one network round-trip.
-- Transactions with `TxOptions` (`IsolationLevel`, `read_only`, `deferrable`) and savepoints (`savepoint`, `release_savepoint`, `rollback_to`).
-- Asynchronous `LISTEN` / `NOTIFY` (`listen`, `unlisten`, `notify`, `poll_notifications`, `wait_notification`).
-- Bulk `COPY IN` and `COPY OUT` (`copy_in`, `copy_out`).
-- Out-of-band query cancellation (`CancelToken.cancel`).
-- Typed `Param` and `Row` decoding for scalars, `BYTEA`, `JSON`/`JSONB`, and 1D PostgreSQL arrays (`INT[]`, `TEXT[]`, `BOOL[]`, nullable elements), plus `OID_*` constants and full `PgError` SQLSTATE / constraint / table metadata.
-- Bounded `Pool` with `PoolConfig` (`max_idle`, `max_open`, `acquire_timeout_ms`, `health_check`), `PoolStats`, and `close_all`.
+- **Simple front door:** `pg.connect(url)`, `pg.pool(url)`, `pg.val(any_value)`, `db.all`/`one`/`first`/`run`/`int`/`text`/`bool`, direct struct decoding (`query_as[T]`, `one_as[T]`, `find_as[T]`, `row.decode[T]`), short row getters (`row.str`/`int`/`float`/`bool`), `db.tx(|tx| ...)` with automatic commit/rollback, `pool.with_conn(|db| ...)`, and automatic closing.
+- **Full PostgreSQL v3.0 protocol:** TLS (`SSLRequest` + system or custom CA PEM), `SCRAM-SHA-256` / `MD5` / `Cleartext` / `Trust`, named/auto prepared statements, pipelined `Batch`, isolation levels and savepoints, `LISTEN`/`NOTIFY`, bulk `COPY IN`/`COPY OUT`, out-of-band `CancelToken`, 1D arrays, JSON/JSONB, and bounded `Pool`.

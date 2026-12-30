@@ -383,9 +383,13 @@ pub fn parse_row_description(body: &[u8]) -> [Column] {
 }
 
 pub fn parse_data_row(body: &[u8], col_names: &[str]) -> Row {
+    return parse_data_row_typed(body, col_names, &[])
+}
+
+pub fn parse_data_row_typed(body: &[u8], col_names: &[str], col_oids: &[i32]) -> Row {
     let mut values: [str?] = []
     if body.len() < 2 {
-        return Row(columns: col_names.copy(), values: values)
+        return Row(columns: col_names.copy(), values: values, type_oids: col_oids.copy())
     }
     let count = read_i16_be(body, 0) as int
     if count > 0 {
@@ -415,5 +419,5 @@ pub fn parse_data_row(body: &[u8], col_names: &[str]) -> Row {
         }
         i += 1
     }
-    return Row(columns: col_names.copy(), values: values)
+    return Row(columns: col_names.copy(), values: values, type_oids: col_oids.copy())
 }

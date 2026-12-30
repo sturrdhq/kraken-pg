@@ -1168,7 +1168,7 @@ test "live PG: SQL injection safety, empty string vs NULL, query_opt, and query_
     let mut no_rows_err = false
     let _ = db.query_one("SELECT id FROM kr_pg_inj_t WHERE val = $1", &[pg.text("nope")]) else _ {
         no_rows_err = true
-        pg.Row(columns: [], values: [])
+        pg.Row(columns: [], values: [], type_oids: [])
     }
     assert(no_rows_err)
 
@@ -1725,4 +1725,127 @@ test "live PG: bounded Pool enforces max_open, reuses with health_check, times o
     tight.close_all()
     pool.close_all()
     assert(false, "expected saturated pool acquire to time out")
+}
+
+struct SimpleUser {
+    id: int
+    name: str
+    age: int
+    active: bool
+    tags: [str]
+}
+
+test "pg.val converts plain Kraken values and Row.decode decodes structs" {
+    assert((pg.encode_param_text(&pg.val("Ada")) else "") == "Ada")
+    assert((pg.encode_param_text(&pg.val(36)) else "") == "36")
+    assert((pg.encode_param_text(&pg.val(true)) else "") == "true")
+    let empty_opt: str? = none
+    assert(pg.encode_param_text(&pg.val(empty_opt)).is_none())
+    assert((pg.encode_param_text(&pg.val([1, 2, 3])) else "") == "{1,2,3}")
+    assert((pg.encode_param_text(&pg.val(["a", "b"])) else "") == "{\"a\",\"b\"}")
+
+    let row = pg.Row(
+        columns: [str("id"), str("name"), str("age"), str("active"), str("tags")],
+        values: [str("7"), str("Ada"), str("36"), str("t"), str("{\"admin\",\"dev\"}")],
+        type_oids: [pg.OID_INT4, pg.OID_TEXT, pg.OID_INT4, pg.OID_BOOL, pg.OID_TEXT_ARRAY],
+    )
+    assert((row.int("id") else 0) == 7)
+    assert((row.str("name") else "") == "Ada")
+    assert(row.bool("active") else false)
+    assert((row.strs("tags") else []) == ["admin", "dev"])
+
+    let u: SimpleUser = row.decode() else err {
+        assert(false, f"row.decode failed: {err}")
+        return
+    }
+    assert(u.id == 7 && u.name == "Ada" && u.age == 36 && u.active && u.tags == ["admin", "dev"])
+}
+
+test "live PG: everyday API (pg.val, query_as, one_as, find_as, tx commit/rollback, pool.with_conn)" {
+    let cfg = live_config() else { return }
+    let mut db = Client.connect(&cfg) else err {
+        assert(false, f"connect failed: {err}")
+        return
+    }
+    let _ = db.exec(
+        "DROP TABLE IF EXISTS kr_pg_simple_t; CREATE TABLE kr_pg_simple_t (id SERIAL PRIMARY KEY, name TEXT NOT NULL, age INT NOT NULL, active BOOLEAN NOT NULL, tags TEXT[] NOT NULL);",
+    ) else err {
+        assert(false, f"DDL failed: {err}")
+        return
+    }
+
+    let _ = db.run(
+        "INSERT INTO kr_pg_simple_t (name, age, active, tags) VALUES ($1, $2, $3, $4)",
+        &[pg.val("Ada"), pg.val(36), pg.val(true), pg.val(["math", "code"])],
+    ) else err {
+        assert(false, f"insert failed: {err}")
+        return
+    }
+
+    let users: [SimpleUser] = db.query_as(
+        "SELECT id, name, age, active, tags FROM kr_pg_simple_t WHERE age >= $1",
+        &[pg.val(18)],
+    ) else err {
+        assert(false, f"query_as failed: {err}")
+        return
+    }
+    assert(
+        users.len() == 1 &&
+            users[0].name == "Ada" &&
+            users[0].active &&
+            users[0].tags == ["math", "code"],
+    )
+
+    let one_u: SimpleUser = db.one_as(
+        "SELECT id, name, age, active, tags FROM kr_pg_simple_t WHERE name = $1",
+        &[pg.val("Ada")],
+    ) else err {
+        assert(false, f"one_as failed: {err}")
+        return
+    }
+    assert(one_u.age == 36)
+
+    let missing_u: SimpleUser? = db.find_as(
+        "SELECT id, name, age, active, tags FROM kr_pg_simple_t WHERE name = $1",
+        &[pg.val("Nobody")],
+    ) else _ {
+        assert(false)
+        return
+    }
+    assert(missing_u.is_none())
+
+    // db.tx commits on success
+    let added = db.tx(|tx| {
+        let _ = try tx.run(
+            "INSERT INTO kr_pg_simple_t (name, age, active, tags) VALUES ($1, $2, $3, $4)",
+            &[pg.val("Grace"), pg.val(85), pg.val(true), pg.val(["cobol"])],
+        )
+        return try tx.int("SELECT COUNT(*) FROM kr_pg_simple_t", &[])
+    }) else err {
+        assert(false, f"tx commit failed: {err}")
+        return
+    }
+    assert(added == 2)
+
+    // db.tx automatically rolls back on error
+    let mut rolled_back = false
+    db.tx(|tx| {
+        let _ = try tx.run(
+            "INSERT INTO kr_pg_simple_t (name, age, active, tags) VALUES ($1, $2, $3, $4)",
+            &[pg.val("Ghost"), pg.val(10), pg.val(false), pg.val(["x"])],
+        )
+        fail pg.PgError.local(str("abort"))
+    }) else _ {
+        rolled_back = true
+    }
+    assert(rolled_back && !db.in_transaction())
+    assert((db.int("SELECT COUNT(*) FROM kr_pg_simple_t", &[]) else 0) == 2)
+
+    // Pool.with_conn acquires, runs, and releases automatically
+    let pool = Pool.with_config(cfg, PoolConfig.new(2, 2).with_health_check(true))
+    let cnt = pool.with_conn(|c| try c.int("SELECT COUNT(*) FROM kr_pg_simple_t", &[])) else 0
+    assert(cnt == 2 && pool.stats().active == 0 && pool.stats().idle == 1)
+    pool.close_all()
+
+    let _ = db.exec("DROP TABLE kr_pg_simple_t") else 0
 }

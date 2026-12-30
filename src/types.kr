@@ -124,6 +124,70 @@ pub fn bool_array(vals: &[bool]) -> Param {
     return Param.BoolArray(out)
 }
 
+/// Converts any plain Kraken value (`str`, `&str`, `int`, `float`, `bool`, `none`,
+/// `[int]`, `[str]`, `[bool]`, or a struct/JSON value) into a typed SQL `Param`.
+pub fn val[V](v: V) -> Param {
+    let raw = json.stringify(&v)
+    let parsed: json.Json = json.parse(&raw) else _ { return Param.Text(raw) }
+    return json_to_param(&parsed)
+}
+
+fn json_to_param(j: &json.Json) -> Param {
+    return when j {
+        Null { Param.Null }
+        Bool(b) { Param.Bool(b) }
+        Int(n) { Param.Int(n) }
+        Num(f) { Param.Float(f) }
+        Str(s) { Param.Text(s.copy()) }
+        Array(items) {
+            if items.is_empty() {
+                return Param.TextArray([])
+            }
+            if items[0].as_int().is_some() {
+                let mut nums: [int] = []
+                let mut all_int = true
+                for it in items {
+                    if let n = it.as_int() {
+                        nums.push(n)
+                    } else {
+                        all_int = false
+                        break
+                    }
+                }
+                if all_int { return Param.IntArray(nums) }
+            }
+            if items[0].as_bool().is_some() {
+                let mut flags: [bool] = []
+                let mut all_bool = true
+                for it in items {
+                    if let b = it.as_bool() {
+                        flags.push(b)
+                    } else {
+                        all_bool = false
+                        break
+                    }
+                }
+                if all_bool { return Param.BoolArray(flags) }
+            }
+            if items[0].as_str().is_some() {
+                let mut strs: [str] = []
+                let mut all_str = true
+                for it in items {
+                    if let s = it.as_str() {
+                        strs.push(s.copy())
+                    } else {
+                        all_str = false
+                        break
+                    }
+                }
+                if all_str { return Param.TextArray(strs) }
+            }
+            Param.Json(j.to_text())
+        }
+        _ { Param.Json(j.to_text()) }
+    }
+}
+
 /// Metadata for one column returned by a query.
 pub struct Column {
     pub name: str
@@ -282,10 +346,11 @@ pub struct PoolStats {
     pub max_idle: usize
 }
 
-/// A single result row with typed accessors by 0-based column index or column name.
+/// A single result row with typed accessors by 0-based column index, column name, or struct `decode[T]`.
 pub struct Row {
     pub columns: [str]
     pub values: [str?]
+    pub type_oids: [i32]
 
     pub fn len(&self) -> usize { return self.values.len() }
 
@@ -323,6 +388,9 @@ pub struct Row {
         return self.get_str(idx)
     }
 
+    /// Short alias for `col_str`.
+    pub fn str(&self, name: &str) -> &str? from self { return self.col_str(name) }
+
     pub fn get_int(&self, idx: usize) -> int? {
         let s = self.get_str(idx) else { return none }
         return s.parse_int()
@@ -332,6 +400,9 @@ pub struct Row {
         let idx = self.index_of(name) else { return none }
         return self.get_int(idx)
     }
+
+    /// Short alias for `col_int`.
+    pub fn int(&self, name: &str) -> int? { return self.col_int(name) }
 
     pub fn get_float(&self, idx: usize) -> float? {
         let s = self.get_str(idx) else { return none }
@@ -343,6 +414,9 @@ pub struct Row {
         return self.get_float(idx)
     }
 
+    /// Short alias for `col_float`.
+    pub fn float(&self, name: &str) -> float? { return self.col_float(name) }
+
     pub fn get_bool(&self, idx: usize) -> bool? {
         let s = self.get_str(idx) else { return none }
         return parse_pg_bool(s)
@@ -352,6 +426,9 @@ pub struct Row {
         let idx = self.index_of(name) else { return none }
         return self.get_bool(idx)
     }
+
+    /// Short alias for `col_bool`.
+    pub fn bool(&self, name: &str) -> bool? { return self.col_bool(name) }
 
     /// Decodes a PostgreSQL `bytea` column (hex format `\x...`).
     pub fn get_bytes(&self, idx: usize) -> [u8]? {
@@ -369,6 +446,9 @@ pub struct Row {
         return self.get_bytes(idx)
     }
 
+    /// Short alias for `col_bytes`.
+    pub fn bytes(&self, name: &str) -> [u8]? { return self.col_bytes(name) }
+
     /// Parses a PostgreSQL `json` or `jsonb` column into a `std/json` value.
     pub fn get_json(&self, idx: usize) -> json.Json? {
         let s = self.get_str(idx) else { return none }
@@ -379,6 +459,9 @@ pub struct Row {
         let idx = self.index_of(name) else { return none }
         return self.get_json(idx)
     }
+
+    /// Short alias for `col_json`.
+    pub fn json(&self, name: &str) -> json.Json? { return self.col_json(name) }
 
     /// Parses a 1D PostgreSQL array column preserving element-level `NULL`s as `none`.
     pub fn get_array(&self, idx: usize) -> [str?]? {
@@ -408,6 +491,9 @@ pub struct Row {
         return self.get_str_array(idx)
     }
 
+    /// Short alias for `col_str_array`.
+    pub fn strs(&self, name: &str) -> [str]? { return self.col_str_array(name) }
+
     /// Parses a non-null 1D integer array column (`INT2[]`, `INT4[]`, `INT8[]`).
     pub fn get_int_array(&self, idx: usize) -> [int]? {
         let elems = self.get_array(idx) else { return none }
@@ -426,6 +512,9 @@ pub struct Row {
         return self.get_int_array(idx)
     }
 
+    /// Short alias for `col_int_array`.
+    pub fn ints(&self, name: &str) -> [int]? { return self.col_int_array(name) }
+
     /// Parses a non-null 1D boolean array column (`BOOL[]`).
     pub fn get_bool_array(&self, idx: usize) -> [bool]? {
         let elems = self.get_array(idx) else { return none }
@@ -443,6 +532,90 @@ pub struct Row {
         let idx = self.index_of(name) else { return none }
         return self.get_bool_array(idx)
     }
+
+    /// Short alias for `col_bool_array`.
+    pub fn bools(&self, name: &str) -> [bool]? { return self.col_bool_array(name) }
+
+    /// Converts this row to a typed `json.Json` object using each column's PostgreSQL type OID.
+    pub fn to_json(&self) -> json.Json {
+        let mut members: [json.Member] = []
+        members.reserve(self.columns.len())
+        let mut i = 0usize
+        while i < self.columns.len() && i < self.values.len() {
+            let oid = i < self.type_oids.len() ? self.type_oids[i] : OID_TEXT
+            let jval = cell_to_json(self.get_str(i), oid)
+            members.push(json.Member(name: self.columns[i].copy(), value: jval))
+            i += 1
+        }
+        return json.Json.Object(members)
+    }
+
+    /// Decodes this row directly into any plain Kraken struct `T` whose field names match the columns.
+    pub fn decode[T](&self) -> T fails PgError {
+        let text = self.to_json().to_text()
+        let out: T = json.parse(&text) else err {
+            fail PgError.local(f"failed to decode row: {err}")
+        }
+        return out
+    }
+}
+
+fn cell_to_json(cell: &str?, oid: i32) -> json.Json {
+    let s = cell else { return json.Json.Null }
+    if oid == OID_BOOL {
+        if let b = parse_pg_bool(s) { return json.Json.Bool(b) }
+    } else if oid == OID_INT2 || oid == OID_INT4 || oid == OID_INT8 || oid == OID_OID {
+        if let n = s.parse_int() { return json.Json.Int(n) }
+    } else if oid == OID_FLOAT4 || oid == OID_FLOAT8 {
+        if let f = s.parse_float() { return json.Json.Num(f) }
+    } else if oid == OID_JSON || oid == OID_JSONB {
+        return json.parse(s) else _ { json.Json.Str(s.copy()) }
+    } else if oid == OID_INT2_ARRAY || oid == OID_INT4_ARRAY || oid == OID_INT8_ARRAY {
+        if let arr = parse_pg_array(s) {
+            let mut items: [json.Json] = []
+            for el in &arr {
+                if let v = el {
+                    if let n = v.parse_int() {
+                        items.push(json.Json.Int(n))
+                    } else {
+                        items.push(json.Json.Str(v.copy()))
+                    }
+                } else {
+                    items.push(json.Json.Null)
+                }
+            }
+            return json.Json.Array(items)
+        }
+    } else if oid == OID_BOOL_ARRAY {
+        if let arr = parse_pg_array(s) {
+            let mut items: [json.Json] = []
+            for el in &arr {
+                if let v = el {
+                    if let b = parse_pg_bool(v) {
+                        items.push(json.Json.Bool(b))
+                    } else {
+                        items.push(json.Json.Str(v.copy()))
+                    }
+                } else {
+                    items.push(json.Json.Null)
+                }
+            }
+            return json.Json.Array(items)
+        }
+    } else if oid == OID_TEXT_ARRAY {
+        if let arr = parse_pg_array(s) {
+            let mut items: [json.Json] = []
+            for el in &arr {
+                if let v = el {
+                    items.push(json.Json.Str(v.copy()))
+                } else {
+                    items.push(json.Json.Null)
+                }
+            }
+            return json.Json.Array(items)
+        }
+    }
+    return json.Json.Str(s.copy())
 }
 
 /// Result of a PostgreSQL query, holding columns, rows, command tag, and affected row count.
@@ -457,6 +630,16 @@ pub struct QueryResult {
     pub fn is_empty(&self) -> bool { return self.rows.is_empty() }
 
     pub fn first(&self) -> &Row? from self { return self.rows.first() }
+
+    /// Decodes every row into a list of typed structs `[T]`.
+    pub fn decode[T](&self) -> [T] fails PgError {
+        let mut out: [T] = []
+        out.reserve(self.rows.len())
+        for row in &self.rows {
+            out.push(try row.decode())
+        }
+        return out
+    }
 }
 
 fn parse_pg_bool(s: &str) -> bool? {

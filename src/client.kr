@@ -159,11 +159,22 @@ pub struct Client {
         return res.rows_affected
     }
 
+    /// Short alias for `execute`.
+    pub fn run(&mut self, sql: &str, params: &[Param]) -> int fails PgError {
+        return try self.execute(sql, params)
+    }
+
     /// Executes a parameterized SQL query (`$1`, `$2`, ...) via the Extended Query Protocol.
     pub fn query(&mut self, sql: &str, params: &[Param]) -> QueryResult fails PgError {
         let wire = encode_extended_query(sql, params)
         try self.send_raw(&wire)
         return try self.read_query_result()
+    }
+
+    /// Executes a query and returns all rows directly.
+    pub fn all(&mut self, sql: &str, params: &[Param]) -> [Row] fails PgError {
+        let res = try self.query(sql, params)
+        return res.rows
     }
 
     /// Executes a parameterized query and returns the first row, failing if zero rows were returned.
@@ -175,6 +186,11 @@ pub struct Client {
         return res.rows[0].copy()
     }
 
+    /// Short alias for `query_one`.
+    pub fn one(&mut self, sql: &str, params: &[Param]) -> Row fails PgError {
+        return try self.query_one(sql, params)
+    }
+
     /// Executes a parameterized query and returns the first row, or `none` if zero rows were returned.
     pub fn query_opt(&mut self, sql: &str, params: &[Param]) -> Row? fails PgError {
         let res = try self.query(sql, params)
@@ -182,6 +198,29 @@ pub struct Client {
             return none
         }
         return res.rows[0].copy()
+    }
+
+    /// Short alias for `query_opt`.
+    pub fn first(&mut self, sql: &str, params: &[Param]) -> Row? fails PgError {
+        return try self.query_opt(sql, params)
+    }
+
+    /// Queries rows and decodes every row directly into struct `T`.
+    pub fn query_as[T](&mut self, sql: &str, params: &[Param]) -> [T] fails PgError {
+        let res = try self.query(sql, params)
+        return try res.decode()
+    }
+
+    /// Queries one row and decodes it into struct `T`, failing if zero rows are returned.
+    pub fn one_as[T](&mut self, sql: &str, params: &[Param]) -> T fails PgError {
+        let row = try self.query_one(sql, params)
+        return try row.decode()
+    }
+
+    /// Queries an optional row and decodes it into `T?`.
+    pub fn find_as[T](&mut self, sql: &str, params: &[Param]) -> T? fails PgError {
+        let row = try self.query_opt(sql, params) else { return none }
+        return try row.decode()
     }
 
     /// Executes a query and decodes column 0 of row 0 as an integer.
@@ -193,6 +232,11 @@ pub struct Client {
         return v
     }
 
+    /// Short alias for `query_scalar_int`.
+    pub fn int(&mut self, sql: &str, params: &[Param]) -> int fails PgError {
+        return try self.query_scalar_int(sql, params)
+    }
+
     /// Executes a query and decodes column 0 of row 0 as text.
     pub fn query_scalar_str(&mut self, sql: &str, params: &[Param]) -> str fails PgError {
         let row = try self.query_one(sql, params)
@@ -202,6 +246,11 @@ pub struct Client {
         return v.copy()
     }
 
+    /// Short alias for `query_scalar_str`.
+    pub fn text(&mut self, sql: &str, params: &[Param]) -> str fails PgError {
+        return try self.query_scalar_str(sql, params)
+    }
+
     /// Executes a query and decodes column 0 of row 0 as a boolean.
     pub fn query_scalar_bool(&mut self, sql: &str, params: &[Param]) -> bool fails PgError {
         let row = try self.query_one(sql, params)
@@ -209,6 +258,11 @@ pub struct Client {
             fail PgError.local(str("scalar column 0 is NULL or not a boolean"))
         }
         return v
+    }
+
+    /// Short alias for `query_scalar_bool`.
+    pub fn bool(&mut self, sql: &str, params: &[Param]) -> bool fails PgError {
+        return try self.query_scalar_bool(sql, params)
     }
 
     /// Creates a named server-side prepared statement and fetches its parameter and column metadata.
@@ -280,6 +334,20 @@ pub struct Client {
 
     pub fn rollback(&mut self) fails PgError {
         let _ = try self.exec("ROLLBACK")
+    }
+
+    /// Runs `body` inside a transaction, committing on success or rolling back automatically on error.
+    pub fn tx[T](
+        &mut self,
+        body: &mut fn(&mut Client) -> T fails PgError,
+    ) -> T from body fails PgError {
+        try self.begin()
+        let out = body(self) else err {
+            self.rollback() else _ {}
+            fail err
+        }
+        try self.commit()
+        return out
     }
 
     pub fn savepoint(&mut self, name: &str) fails PgError {
@@ -475,6 +543,7 @@ pub struct Client {
     }
 
     /// Gracefully sends the PostgreSQL Terminate (`'X'`) message.
+    /// Underlying TCP/TLS sockets also close automatically when `Client` goes out of scope.
     pub fn close(self) {
         let mut s = self
         if !s.is_broken {
@@ -639,6 +708,7 @@ pub struct Client {
     fn read_query_result(&mut self) -> QueryResult fails PgError {
         let mut columns: [Column] = []
         let mut col_names: [str] = []
+        let mut col_oids: [i32] = []
         let mut rows: [Row] = []
         let mut command_tag = str("")
         let mut rows_affected = 0
@@ -650,11 +720,13 @@ pub struct Client {
             if msg.tag == 'T' {
                 columns = parse_row_description(&msg.body)
                 col_names.clear()
+                col_oids.clear()
                 for c in &columns {
                     col_names.push(c.name.copy())
+                    col_oids.push(c.type_oid)
                 }
             } else if msg.tag == 'D' {
-                rows.push(parse_data_row(&msg.body, &col_names))
+                rows.push(parse_data_row_typed(&msg.body, &col_names, &col_oids))
             } else if msg.tag == 'C' {
                 let mut pos = 0usize
                 command_tag = read_cstr(&msg.body, &mut pos)
@@ -698,6 +770,7 @@ pub struct Client {
         results.reserve(expected)
         let mut columns: [Column] = []
         let mut col_names: [str] = []
+        let mut col_oids: [i32] = []
         let mut rows: [Row] = []
         let mut first_err: PgError? = none
 
@@ -707,14 +780,17 @@ pub struct Client {
             if msg.tag == 'T' {
                 columns = parse_row_description(&msg.body)
                 col_names.clear()
+                col_oids.clear()
                 for c in &columns {
                     col_names.push(c.name.copy())
+                    col_oids.push(c.type_oid)
                 }
             } else if msg.tag == 'n' {
                 columns.clear()
                 col_names.clear()
+                col_oids.clear()
             } else if msg.tag == 'D' {
-                rows.push(parse_data_row(&msg.body, &col_names))
+                rows.push(parse_data_row_typed(&msg.body, &col_names, &col_oids))
             } else if msg.tag == 'C' {
                 let mut pos = 0usize
                 let tag = read_cstr(&msg.body, &mut pos)
@@ -727,6 +803,7 @@ pub struct Client {
                 ))
                 columns.clear()
                 col_names.clear()
+                col_oids.clear()
                 rows.clear()
             } else if msg.tag == 'I' {
                 results.push(QueryResult(
@@ -737,6 +814,7 @@ pub struct Client {
                 ))
                 columns.clear()
                 col_names.clear()
+                col_oids.clear()
                 rows.clear()
             } else if msg.tag == 'E' {
                 if first_err.is_none() {
@@ -1058,4 +1136,34 @@ pub struct Pool {
             ),
         )
     }
+
+    /// Acquires a connection, runs `body`, and always returns the connection to the pool afterward.
+    pub fn with_conn[T](
+        &self,
+        body: &mut fn(&mut Client) -> T fails PgError,
+    ) -> T from body fails PgError {
+        let mut conn = try self.acquire()
+        let out = body(&mut conn) else err {
+            self.release(conn)
+            fail err
+        }
+        self.release(conn)
+        return out
+    }
+}
+
+/// Connects to PostgreSQL using a `postgres://` or `postgresql://` URL.
+pub fn connect(url: &str) -> Client fails PgError {
+    return try Client.connect_url(url)
+}
+
+/// Creates a connection pool from a URL with sensible defaults (`max_idle = 8`, `max_open = 16`, health checks on).
+pub fn pool(url: &str) -> Pool fails PgError {
+    return try Pool.from_url_with_config(url, PoolConfig.new(8, 16).with_health_check(true))
+}
+
+/// Creates a connection pool from a URL with a custom maximum open connection limit.
+pub fn pool_with(url: &str, max_open: int) -> Pool fails PgError {
+    let cap = max_open.max(1)
+    return try Pool.from_url_with_config(url, PoolConfig.new(cap, cap).with_health_check(true))
 }
