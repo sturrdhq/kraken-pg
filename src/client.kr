@@ -1,7 +1,7 @@
 import "std/clock"
 import "std/net"
 import "std/sync"
-import Mutex from "std/sync"
+import { Mutex, Receiver, Sender } from "std/sync"
 import "std/tls"
 
 enum Transport {
@@ -68,6 +68,9 @@ pub struct CancelToken {
         tcp.write_all(&req, self.timeout_ms) else err {
             fail PgError.local(f"cancel write failed: {err}")
         }
+        // The server says nothing and hangs up when it has read this. Going away earlier could lose the request.
+        let mut rest: [u8] = []
+        let _ = tcp.read(&mut rest, 1, self.timeout_ms) else 0usize
     }
 }
 
@@ -93,7 +96,10 @@ pub struct CancelToken {
 pub struct Client {
     io: Transport
     buf: [u8]
+    /// What comes before this has been read already.
     pos: usize
+    /// Where the body of the last message starts. It ends at `pos`.
+    from: usize
     host: str
     port: u16
     tls_enabled: bool
@@ -103,7 +109,11 @@ pub struct Client {
     pub backend_secret: i32
     tx_status: u8
     is_broken: bool
+    /// It gets messages of a channel, so it isn't as the pool made it.
+    is_listening: bool
+    last_used_ns: int
     next_stmt_id: int
+    next_savepoint: int
     notifications: [Notification]
 
     /// Connects using a `postgres://` or `postgresql://` URL.
@@ -123,6 +133,7 @@ pub struct Client {
             io: neg.io,
             buf: [],
             pos: 0,
+            from: 0,
             host: cfg.host.copy(),
             port: cfg.port,
             tls_enabled: neg.is_tls,
@@ -132,10 +143,14 @@ pub struct Client {
             backend_secret: 0i32,
             tx_status: 'I',
             is_broken: false,
+            is_listening: false,
+            last_used_ns: 0,
             next_stmt_id: 1,
+            next_savepoint: 1,
             notifications: [],
         )
 
+        for part in [&cfg.user, &cfg.database, &cfg.application_name] { try refuse_nul(part) }
         let startup = encode_startup(&cfg.user, &cfg.database, &cfg.application_name)
         try client.send_raw(&startup)
         try client.authenticate(cfg)
@@ -175,9 +190,7 @@ pub struct Client {
 
     /// Executes a Simple Query string (supports multi-statement DDL scripts) and returns affected rows.
     pub fn exec(&mut self, sql: &str) -> int fails PgError {
-        let wire = encode_simple_query(sql)
-        try self.send_raw(&wire)
-        let res = try self.read_query_result()
+        let res = try self.run_simple(sql)
         return res.rows_affected
     }
 
@@ -194,6 +207,7 @@ pub struct Client {
 
     /// Executes a parameterized SQL query (`$1`, `$2`, ...) via the Extended Query Protocol.
     pub fn query(&mut self, sql: &str, params: &[Param]) -> QueryResult fails PgError {
+        try check_request(sql, params)
         let wire = encode_extended_query(sql, params)
         try self.send_raw(&wire)
         return try self.read_query_result()
@@ -208,10 +222,8 @@ pub struct Client {
     /// Executes a parameterized query and returns the first row, failing if zero rows were returned.
     pub fn query_one(&mut self, sql: &str, params: &[Param]) -> Row fails PgError {
         let res = try self.query(sql, params)
-        if res.rows.is_empty() {
-            fail PgError.local(str("query returned no rows"))
-        }
-        return res.rows[0].copy()
+        let mut rows = res.rows
+        return rows.remove(0) else { fail PgError.local(str("query returned no rows")) }
     }
 
     /// Short alias for `query_one`.
@@ -222,10 +234,8 @@ pub struct Client {
     /// Executes a parameterized query and returns the first row, or `none` if zero rows were returned.
     pub fn query_opt(&mut self, sql: &str, params: &[Param]) -> Row? fails PgError {
         let res = try self.query(sql, params)
-        if res.rows.is_empty() {
-            return none
-        }
-        return res.rows[0].copy()
+        let mut rows = res.rows
+        return rows.remove(0)
     }
 
     /// Short alias for `query_opt`.
@@ -321,6 +331,8 @@ pub struct Client {
     /// }
     /// ```
     pub fn prepare(&mut self, name: &str, sql: &str) -> Statement fails PgError {
+        try refuse_nul(name)
+        try check_request(sql, &[])
         let wire = encode_prepare(name, sql)
         try self.send_raw(&wire)
         return try self.read_prepare_result(name, sql)
@@ -340,6 +352,7 @@ pub struct Client {
         stmt: &Statement,
         params: &[Param],
     ) -> QueryResult fails PgError {
+        try check_request("", params)
         let wire = encode_execute_prepared(&stmt.name, params)
         try self.send_raw(&wire)
         return try self.read_query_result()
@@ -358,6 +371,7 @@ pub struct Client {
 
     /// Deallocates a prepared statement by name.
     pub fn deallocate_name(&mut self, name: &str) fails PgError {
+        try refuse_nul(name)
         let wire = encode_close_statement(name)
         try self.send_raw(&wire)
         let _ = try self.read_query_result()
@@ -368,25 +382,70 @@ pub struct Client {
         if batch.is_empty() {
             return []
         }
-        let wire = encode_batch(&batch.items)
+        for item in &batch.items { try check_request(&item.sql, &item.params) }
+        // The server starts to answer before it has read everything. If nobody read that, both sides would wait for the
+        // other one to go on. So a long batch is sent in parts, and the answers are read in between.
+        let mut results: [QueryResult] = []
+        results.reserve(batch.len())
+        let mut next = 0usize
+        while next < batch.len() {
+            let mut wire: [u8] = []
+            while next < batch.len() {
+                let item = &batch.items[next]
+                let before = wire.len()
+                push_batch_item(&mut wire, item)
+                if before > 0 && wire.len() > BATCH_PART {
+                    wire.truncate(before)
+                    break
+                }
+                next += 1
+            }
+            let is_last = next == batch.len()
+            if is_last { push_sync(&mut wire) } else { push_flush(&mut wire) }
+            try self.send_raw(&wire)
+            try self.read_batch_results(&mut results, next, is_last)
+        }
+        return results
+    }
+
+    /// Sends one or more commands without parameters.
+    fn run_simple(&mut self, sql: &str) -> QueryResult fails PgError {
+        try check_request(sql, &[])
+        let wire = encode_simple_query(sql)
         try self.send_raw(&wire)
-        return try self.read_batch_results(batch.len())
+        return try self.read_query_result()
+    }
+
+    fn refuse_second_begin(&self) fails PgError {
+        if self.in_transaction() {
+            fail PgError.local(str(
+                "a transaction is already open: use `tx` or `savepoint` for one inside of it",
+            ))
+        }
     }
 
     /// Starts a transaction with `BEGIN`.
     pub fn begin(&mut self) fails PgError {
+        try self.refuse_second_begin()
         let _ = try self.exec("BEGIN")
     }
 
     /// Starts a transaction with custom isolation level and access mode options.
     pub fn begin_with(&mut self, opts: &TxOptions) fails PgError {
+        try self.refuse_second_begin()
         let sql = opts.to_begin_sql()
         let _ = try self.exec(&sql)
     }
 
     /// Commits the current transaction with `COMMIT`.
     pub fn commit(&mut self) fails PgError {
-        let _ = try self.exec("COMMIT")
+        let res = try self.run_simple("COMMIT")
+        // After an error inside of the transaction, the server answers a COMMIT with this, and not with an error.
+        if res.command_tag == "ROLLBACK" {
+            fail PgError.local(str(
+                "nothing was saved: a command in this transaction had failed, so the server rolled it back",
+            ))
+        }
     }
 
     /// Aborts the current transaction with `ROLLBACK`.
@@ -410,12 +469,23 @@ pub struct Client {
         &mut self,
         body: &mut fn(&mut Client) -> T fails PgError,
     ) -> T from body fails PgError {
-        try self.begin()
+        let is_inner = self.in_transaction()
+        let name = f"kraken_tx_{self.next_savepoint}"
+        if is_inner {
+            self.next_savepoint += 1
+            try self.savepoint(&name)
+        } else {
+            try self.begin()
+        }
         let out = body(self) else err {
-            self.rollback() else _ {}
+            if is_inner { self.rollback_to(&name) else _ {} } else { self.rollback() else _ {} }
             fail err
         }
-        try self.commit()
+        if is_inner {
+            try self.release_savepoint(&name)
+        } else if self.in_transaction() {
+            try self.commit()
+        }
         return out
     }
 
@@ -499,7 +569,8 @@ pub struct Client {
 
         let start_ns = clock.monotonic_ns()
         let has_limit = timeout_ms >= 0
-        let limit_ns = has_limit ? timeout_ms * 1000000 : 0
+        // Some weeks at most, so that even the largest number is fine.
+        let limit_ns = has_limit ? timeout_ms.min(4000000000) * 1000000 : 0
 
         while true {
             let mut rem_ms = timeout_ms
@@ -522,16 +593,10 @@ pub struct Client {
                 }
             }
 
-            let msg = try self.read_message()
-            if msg.tag == 'A' {
-                return parse_notification_response(&msg.body)
-            } else if msg.tag == 'S' {
-                self.record_param(&msg.body)
-            } else if msg.tag == 'N' {
-                continue
-            } else if msg.tag == 'E' {
-                fail parse_error_response(&msg.body)
-            }
+            let tag = try self.next_message()
+            if tag == 'A' { return parse_notification_response(self.body()) }
+            if tag == 'E' { fail self.take_error() }
+            let _ = self.take_news(tag)
         }
     }
 
@@ -546,48 +611,31 @@ pub struct Client {
     /// }
     /// ```
     pub fn copy_in(&mut self, sql: &str, data: &[u8]) -> int fails PgError {
+        try check_request(sql, &[])
         let wire = encode_simple_query(sql)
         try self.send_raw(&wire)
 
-        let mut entered_copy = false
         let mut first_err: PgError? = none
-        while !entered_copy {
-            let msg = try self.read_message()
-            if msg.tag == 'G' {
-                entered_copy = true
-            } else if msg.tag == 'E' {
-                if first_err.is_none() {
-                    first_err = parse_error_response(&msg.body)
-                }
-            } else if msg.tag == 'Z' {
-                if !msg.body.is_empty() {
-                    self.tx_status = msg.body[0]
-                }
-                if let err = first_err {
-                    fail err
-                }
-                fail PgError.local(str("COPY IN query did not enter CopyInResponse state"))
-            } else if msg.tag == 'A' {
-                self.notifications.push(parse_notification_response(&msg.body))
-            } else if msg.tag == 'S' {
-                self.record_param(&msg.body)
-            } else if msg.tag == 'N' {
-                continue
+        while true {
+            let tag = try self.next_answer()
+            if tag == 'G' { break }
+            if tag == 'E' {
+                if first_err.is_none() { first_err = self.take_error() }
+            } else if tag == 'H' {
+                first_err = PgError.local(str(
+                    "this COPY gives data instead of taking it: use `copy_out`",
+                ))
+            } else if tag == 'Z' {
+                self.note_ready()
+                if let err = first_err { fail err }
+                fail PgError.local(str("this isn't a COPY ... FROM STDIN, so it takes no data"))
             }
         }
 
-        let chunk_size = 32768usize
         let mut off = 0usize
         while off < data.len() {
-            let end = (off + chunk_size).min(data.len())
-            let mut slice: [u8] = []
-            slice.reserve(end - off)
-            let mut k = off
-            while k < end {
-                slice.push(data[k])
-                k += 1
-            }
-            let frame = encode_copy_data(&slice)
+            let end = (off + 32768).min(data.len())
+            let frame = encode_copy_data(data[off..end])
             try self.send_raw(&frame)
             off = end
         }
@@ -601,35 +649,29 @@ pub struct Client {
 
     /// Streams rows out of PostgreSQL using `COPY ... TO STDOUT` and returns all received bytes.
     pub fn copy_out(&mut self, sql: &str) -> [u8] fails PgError {
+        try check_request(sql, &[])
         let wire = encode_simple_query(sql)
         try self.send_raw(&wire)
 
         let mut out: [u8] = []
         let mut first_err: PgError? = none
+        let mut is_copy = false
 
         while true {
-            let msg = try self.read_message()
-            if msg.tag == 'H' {
-                // CopyOutResponse — CopyData frames follow
-                continue
-            } else if msg.tag == 'd' {
-                for b in &msg.body { out.push(b) }
-            } else if msg.tag == 'c' || msg.tag == 'C' || msg.tag == 'N' {
-                continue
-            } else if msg.tag == 'A' {
-                self.notifications.push(parse_notification_response(&msg.body))
-            } else if msg.tag == 'S' {
-                self.record_param(&msg.body)
-            } else if msg.tag == 'E' {
-                if first_err.is_none() {
-                    first_err = parse_error_response(&msg.body)
-                }
-            } else if msg.tag == 'Z' {
-                if !msg.body.is_empty() {
-                    self.tx_status = msg.body[0]
-                }
-                if let err = first_err {
-                    fail err
+            let tag = try self.next_answer()
+            if tag == 'H' {
+                is_copy = true
+            } else if tag == 'd' {
+                out.extend(self.body())
+            } else if tag == 'G' {
+                fail self.ends_in_copy()
+            } else if tag == 'E' {
+                if first_err.is_none() { first_err = self.take_error() }
+            } else if tag == 'Z' {
+                self.note_ready()
+                if let err = first_err { fail err }
+                if !is_copy {
+                    fail PgError.local(str("this isn't a COPY ... TO STDOUT, so it gives no data"))
                 }
                 return out
             }
@@ -650,9 +692,11 @@ pub struct Client {
     fn authenticate(&mut self, cfg: &Config) fails PgError {
         let mut scram_first: ScramFirst? = none
         let mut scram_final: ScramFinal? = none
+        let mut is_proven = false
 
         while true {
-            let msg = try self.read_message()
+            let tag = try self.next_answer()
+            let msg = WireMessage(tag: tag, body: self.body().copy())
 
             if msg.tag == 'R' {
                 if msg.body.len() < 4 {
@@ -661,13 +705,26 @@ pub struct Client {
                 let auth_code = read_i32_be(&msg.body, 0) as int
 
                 if auth_code == 0 {
-                    // AuthenticationOk
-                    continue
+                    // AuthenticationOk. Only somebody who knows the password can end the exchange, and who leaves that out
+                    // isn't the server.
+                    if scram_first.is_some() && !is_proven {
+                        self.is_broken = true
+                        fail PgError.local(str(
+                            "the server didn't prove that it knows the password, so this may be another server",
+                        ))
+                    }
                 } else if auth_code == 3 {
                     // AuthenticationCleartextPassword
                     let pw = &cfg.password else {
                         fail PgError.local(str(
                             "PostgreSQL requested password, but none was configured",
+                        ))
+                    }
+                    // Somebody in between can say that the server has no encryption, and then ask for the password.
+                    if !self.tls_enabled && cfg.ssl_mode != SslMode.Disable {
+                        self.is_broken = true
+                        fail PgError.local(str(
+                            "the server wants the password as plain text, but the connection isn't encrypted: use sslmode=require, or sslmode=disable if everybody in this network may read it",
                         ))
                     }
                     let reply = encode_password_message(pw)
@@ -734,29 +791,23 @@ pub struct Client {
                         fail PgError.local(str("invalid UTF-8 in SCRAM server-final-message"))
                     }
                     scram_verify_server(fin, &srv_final) else err {
+                        self.is_broken = true
                         fail PgError.local(err)
                     }
+                    is_proven = true
                 } else {
                     fail PgError.local(f"unsupported PostgreSQL authentication method {auth_code}")
                 }
-            } else if msg.tag == 'S' {
-                self.record_param(&msg.body)
             } else if msg.tag == 'K' {
                 if msg.body.len() >= 8 {
                     self.backend_pid = read_i32_be(&msg.body, 0)
                     self.backend_secret = read_i32_be(&msg.body, 4)
                 }
-            } else if msg.tag == 'A' {
-                self.notifications.push(parse_notification_response(&msg.body))
             } else if msg.tag == 'Z' {
-                if !msg.body.is_empty() {
-                    self.tx_status = msg.body[0]
-                }
+                self.note_ready()
                 return
             } else if msg.tag == 'E' {
-                fail parse_error_response(&msg.body)
-            } else if msg.tag == 'N' {
-                continue
+                fail self.take_error()
             }
         }
     }
@@ -767,168 +818,189 @@ pub struct Client {
         let mut first_err: PgError? = none
 
         while true {
-            let msg = try self.read_message()
-            if msg.tag == 't' {
-                param_oids = parse_parameter_description(&msg.body)
-            } else if msg.tag == 'T' {
-                columns = parse_row_description(&msg.body)
-            } else if msg.tag == 'E' {
-                if first_err.is_none() {
-                    first_err = parse_error_response(&msg.body)
-                }
-            } else if msg.tag == 'A' {
-                self.notifications.push(parse_notification_response(&msg.body))
-            } else if msg.tag == 'S' {
-                self.record_param(&msg.body)
-            } else if msg.tag == 'Z' {
-                if !msg.body.is_empty() {
-                    self.tx_status = msg.body[0]
-                }
-                if let err = first_err {
-                    fail err
-                }
+            let tag = try self.next_answer()
+            if tag == 't' {
+                param_oids = parse_parameter_description(self.body())
+            } else if tag == 'T' {
+                columns = parse_row_description(self.body())
+            } else if tag == 'E' {
+                if first_err.is_none() { first_err = self.take_error() }
+            } else if tag == 'Z' {
+                self.note_ready()
+                if let err = first_err { fail err }
                 return Statement(
                     name: name.copy(),
                     sql: sql.copy(),
                     param_oids: param_oids,
                     columns: columns,
                 )
-            } else if msg.tag == '1' || msg.tag == 'n' || msg.tag == 'N' {
-                continue
             }
         }
     }
 
     fn read_query_result(&mut self) -> QueryResult fails PgError {
         let mut columns: [Column] = []
-        let mut col_names: [str] = []
-        let mut col_oids: [i32] = []
+        let mut reader = RowReader.new(&[])
         let mut rows: [Row] = []
         let mut command_tag = str("")
-        let mut rows_affected = 0
         let mut first_err: PgError? = none
 
         while true {
-            let msg = try self.read_message()
+            let tag = try self.next_answer()
 
-            if msg.tag == 'T' {
-                columns = parse_row_description(&msg.body)
-                col_names.clear()
-                col_oids.clear()
-                for c in &columns {
-                    col_names.push(c.name.copy())
-                    col_oids.push(c.type_oid)
-                }
-            } else if msg.tag == 'D' {
-                rows.push(parse_data_row_typed(&msg.body, &col_names, &col_oids))
-            } else if msg.tag == 'C' {
+            if tag == 'D' {
+                if first_err.is_some() { continue }
+                reader.add(self.body()) else err { first_err = err }
+            } else if tag == 'T' {
+                columns = parse_row_description(self.body())
+                let done = reader
+                reader = RowReader.new(&columns)
+                done.finish(&mut rows)
+            } else if tag == 'C' {
                 let mut pos = 0usize
-                command_tag = read_cstr(&msg.body, &mut pos)
-                rows_affected = parse_command_tag_count(&command_tag)
-            } else if msg.tag == 'E' {
-                if first_err.is_none() {
-                    first_err = parse_error_response(&msg.body)
-                }
-            } else if msg.tag == 'A' {
-                self.notifications.push(parse_notification_response(&msg.body))
-            } else if msg.tag == 'Z' {
-                if !msg.body.is_empty() {
-                    self.tx_status = msg.body[0]
-                }
-                if let err = first_err {
-                    fail err
-                }
+                command_tag = read_cstr(self.body(), &mut pos)
+                if command_tag == "LISTEN" { self.is_listening = true }
+            } else if tag == 'E' {
+                if first_err.is_none() { first_err = self.take_error() }
+            } else if tag == 'G' || tag == 'W' {
+                fail self.ends_in_copy()
+            } else if tag == 'H' {
+                first_err = PgError.local(str("this COPY gives data: use `copy_out` to get it"))
+            } else if tag == 'Z' {
+                self.note_ready()
+                if let err = first_err { fail err }
+                reader.finish(&mut rows)
+                let affected = parse_command_tag_count(&command_tag)
                 return QueryResult(
                     columns: columns,
                     rows: rows,
                     command_tag: command_tag,
-                    rows_affected: rows_affected,
+                    rows_affected: affected,
                 )
-            } else if msg.tag == 'S' {
-                self.record_param(&msg.body)
-            } else if msg.tag == '1' ||
-                msg.tag == '2' ||
-                msg.tag == '3' ||
-                msg.tag == 'n' ||
-                msg.tag == 'I' ||
-                msg.tag == 'N'
-            {
-                // ParseComplete, BindComplete, CloseComplete, NoData, EmptyQueryResponse, Notice
-                continue
             }
         }
     }
 
-    fn read_batch_results(&mut self, expected: usize) -> [QueryResult] fails PgError {
-        let mut results: [QueryResult] = []
-        results.reserve(expected)
+    /// Reads the answers of a batch until there are `expected` of them, or until the end if this was the last part.
+    fn read_batch_results(
+        &mut self,
+        results: &mut [QueryResult],
+        expected: usize,
+        is_last: bool,
+    ) fails PgError {
         let mut columns: [Column] = []
-        let mut col_names: [str] = []
-        let mut col_oids: [i32] = []
-        let mut rows: [Row] = []
+        let mut reader = RowReader.new(&[])
         let mut first_err: PgError? = none
+        let mut is_ending = is_last
 
-        while true {
-            let msg = try self.read_message()
+        while is_ending || results.len() < expected {
+            let tag = try self.next_answer()
 
-            if msg.tag == 'T' {
-                columns = parse_row_description(&msg.body)
-                col_names.clear()
-                col_oids.clear()
-                for c in &columns {
-                    col_names.push(c.name.copy())
-                    col_oids.push(c.type_oid)
+            if tag == 'D' {
+                if first_err.is_some() { continue }
+                reader.add(self.body()) else err { first_err = err }
+            } else if tag == 'T' {
+                columns = parse_row_description(self.body())
+                reader = RowReader.new(&columns)
+            } else if tag == 'C' || tag == 'I' {
+                let mut command_tag = str("")
+                if tag == 'C' {
+                    let mut pos = 0usize
+                    command_tag = read_cstr(self.body(), &mut pos)
+                    if command_tag == "LISTEN" { self.is_listening = true }
                 }
-            } else if msg.tag == 'n' {
-                columns.clear()
-                col_names.clear()
-                col_oids.clear()
-            } else if msg.tag == 'D' {
-                rows.push(parse_data_row_typed(&msg.body, &col_names, &col_oids))
-            } else if msg.tag == 'C' {
-                let mut pos = 0usize
-                let tag = read_cstr(&msg.body, &mut pos)
-                let affected = parse_command_tag_count(&tag)
+                let affected = parse_command_tag_count(&command_tag)
+                let mut rows: [Row] = []
+                let done = reader
+                reader = RowReader.new(&[])
+                done.finish(&mut rows)
+                let its_columns = columns
+                columns = []
                 results.push(QueryResult(
-                    columns: columns.copy(),
-                    rows: rows.copy(),
-                    command_tag: tag,
+                    columns: its_columns,
+                    rows: rows,
+                    command_tag: command_tag,
                     rows_affected: affected,
                 ))
-                columns.clear()
-                col_names.clear()
-                col_oids.clear()
-                rows.clear()
-            } else if msg.tag == 'I' {
-                results.push(QueryResult(
-                    columns: [],
-                    rows: [],
-                    command_tag: str(""),
-                    rows_affected: 0,
-                ))
-                columns.clear()
-                col_names.clear()
-                col_oids.clear()
-                rows.clear()
-            } else if msg.tag == 'E' {
-                if first_err.is_none() {
-                    first_err = parse_error_response(&msg.body)
+            } else if tag == 'E' {
+                if first_err.is_none() { first_err = self.take_error() }
+                if !is_ending {
+                    // The server skips everything until it gets this, and only then says that it is ready.
+                    let mut wire: [u8] = []
+                    push_sync(&mut wire)
+                    try self.send_raw(&wire)
+                    is_ending = true
                 }
-            } else if msg.tag == 'A' {
-                self.notifications.push(parse_notification_response(&msg.body))
-            } else if msg.tag == 'S' {
-                self.record_param(&msg.body)
-            } else if msg.tag == 'Z' {
-                if !msg.body.is_empty() {
-                    self.tx_status = msg.body[0]
-                }
-                if let err = first_err {
-                    fail err
-                }
-                return results
-            } else if msg.tag == '1' || msg.tag == '2' || msg.tag == 'N' {
-                continue
+            } else if tag == 'G' || tag == 'W' {
+                fail self.ends_in_copy()
+            } else if tag == 'Z' {
+                self.note_ready()
+                break
             }
+        }
+        if let err = first_err {
+            if !is_ending { self.is_broken = true }
+            fail err
+        }
+    }
+
+    /// The server waits for data now that nobody has. Only the end of the connection gets it out of that.
+    fn ends_in_copy(&mut self) -> PgError {
+        self.is_broken = true
+        return PgError.local(str(
+            "this COPY takes data, so use `copy_in`. The connection has been ended",
+        ))
+    }
+
+    /// Whether a connection that nobody has used for a while can be used again. The server may have ended it since. That can
+    /// be seen here without asking it. Only for one that has been idle for long, `asks` sends it a question too.
+    fn still_works(&mut self, asks: bool) -> bool {
+        let mut is_ready = true
+        self.io.wait(0) else _ { is_ready = false }
+        let idle_ns = clock.monotonic_ns() - self.last_used_ns
+        if !is_ready && !(asks && idle_ns > 1000000000) { return true }
+        // Something is there: news, or the end.
+        self.ping() else _ { return false }
+        return true
+    }
+
+    /// Remembers the state of the transaction that `ReadyForQuery` tells.
+    fn note_ready(&mut self) {
+        let status = self.body().get(0) else 'I'
+        self.tx_status = status
+    }
+
+    /// The error that the last message has in it. After a fatal one, the server hangs up.
+    fn take_error(&mut self) -> PgError {
+        let err = parse_error_response(self.body())
+        if err.severity == "FATAL" || err.severity == "PANIC" { self.is_broken = true }
+        return err
+    }
+
+    /// Takes a message that can come at any time. Gives back whether it was one.
+    fn take_news(&mut self, tag: u8) -> bool {
+        if tag == 'A' {
+            self.notifications.push(parse_notification_response(self.body()))
+            return true
+        }
+        if tag == 'S' {
+            let body = self.body().copy()
+            self.record_param(&body)
+            return true
+        }
+        return tag == 'N'
+    }
+
+    /// The next message that belongs to an answer. A fatal error ends everything.
+    fn next_answer(&mut self) -> u8 fails PgError {
+        while true {
+            let tag = try self.next_message()
+            if self.take_news(tag) { continue }
+            if tag == 'E' {
+                let err = self.take_error()
+                if self.is_broken { fail err }
+            }
+            return tag
         }
     }
 
@@ -942,6 +1014,9 @@ pub struct Client {
     }
 
     fn send_raw(&mut self, data: &[u8]) fails PgError {
+        if self.is_broken {
+            fail PgError.local(str("this connection has ended or failed before, so make a new one"))
+        }
         self.io.write_all(data, self.timeout_ms) else err {
             self.is_broken = true
             fail PgError.local(f"write failed: {err}")
@@ -958,7 +1033,13 @@ pub struct Client {
                 self.pos = 0
             }
         }
-        let got = self.io.read(&mut self.buf, 16384, self.timeout_ms) else err {
+        // Much is coming if the last time everything was full.
+        let had = self.buf.len() - self.pos
+        let got = self.io.read(
+            &mut self.buf,
+            had < 16384 ? 16384 : 131072,
+            self.timeout_ms,
+        ) else err {
             self.is_broken = true
             fail PgError.local(f"read failed: {err}")
         }
@@ -968,32 +1049,52 @@ pub struct Client {
         }
     }
 
-    fn read_exact(&mut self, n: usize) -> [u8] fails PgError {
-        while self.buf.len() - self.pos < n {
-            try self.refill()
+    /// Reads one message. `body()` gives what is in it until the next one is read.
+    fn next_message(&mut self) -> u8 fails PgError {
+        while self.buf.len() - self.pos < 5 { try self.refill() }
+        let tag = self.buf[self.pos]
+        let len = self.buf.read_u32_be(self.pos + 1) as usize
+        if len < 4 || len > MOST_BYTES + 1024 {
+            self.is_broken = true
+            fail PgError.local(f"invalid PostgreSQL message length {len}")
         }
-        let mut out: [u8] = []
-        out.reserve(n)
-        let mut i = 0usize
-        while i < n {
-            out.push(self.buf[self.pos + i])
-            i += 1
-        }
-        self.pos += n
-        return out
+        while self.buf.len() - self.pos < len + 1 { try self.refill() }
+        self.from = self.pos + 5
+        self.pos += len + 1
+        return tag
     }
 
-    fn read_message(&mut self) -> WireMessage fails PgError {
-        let hdr = try self.read_exact(5)
-        let tag = hdr[0]
-        let total_len = read_i32_be(&hdr, 1) as int
-        if total_len < 4 {
-            self.is_broken = true
-            fail PgError.local(f"invalid PostgreSQL message length {total_len}")
+    fn body(&self) -> &[u8] from self { return self.buf[self.from..self.pos] }
+}
+
+/// PostgreSQL takes at most 1 GiB in one message.
+const MOST_BYTES: usize = 1073741824
+/// How much of a batch is sent before its answers are read.
+const BATCH_PART: usize = 32768
+
+/// A text that ends with a NUL byte in the protocol can't have one inside: the server would take the rest for something
+/// else.
+fn refuse_nul(text: &str) fails PgError {
+    if text.bytes().contains(&0u8) {
+        fail PgError.local(str("a name or a command can't have a NUL byte in it"))
+    }
+}
+
+fn check_request(sql: &str, params: &[Param]) fails PgError {
+    try refuse_nul(sql)
+    if params.len() > 65535 {
+        fail PgError.local(f"{params.len()} parameters, but PostgreSQL takes at most 65535")
+    }
+    let mut size = sql.len()
+    for p in params {
+        size += when p {
+            Text(s) | Json(s) { s.len() }
+            Bytes(b) { b.len() * 2 }
+            _ { 0usize }
         }
-        let body_len = (total_len - 4) as usize
-        let body = body_len > 0 ? try self.read_exact(body_len) : []
-        return WireMessage(tag: tag, body: body)
+    }
+    if size > MOST_BYTES - 1048576 {
+        fail PgError.local(f"{size} bytes in one command, but PostgreSQL takes at most 1 GiB")
     }
 }
 
@@ -1038,17 +1139,9 @@ fn negotiate_ssl(tcp: net.TcpStream, cfg: &Config) -> NegotiatedTransport fails 
 }
 
 fn bytes_slice_text(data: &[u8], start: usize) -> str? {
-    let mut sub: [u8] = []
-    if start < data.len() {
-        sub.reserve(data.len() - start)
-        let mut i = start
-        while i < data.len() {
-            sub.push(data[i])
-            i += 1
-        }
-    }
-    let t = sub.text() else { return none }
-    return t.copy()
+    if start > data.len() { return none }
+    let text = data[start..].text() else { return none }
+    return text.copy()
 }
 
 struct PoolInner {
@@ -1059,13 +1152,19 @@ struct PoolInner {
     max_open: usize
     acquire_timeout_ms: int
     health_check: bool
+    /// Gives a place back to whoever waits for one. `none` without a limit, and after the pool has been closed.
+    places: Sender[bool]?
     closed: bool
+
+    fn give_back(&mut self) {
+        self.active = self.active.saturating_sub(1)
+        if let places = &self.places { places.try_send(true) else _ {} }
+    }
 }
 
 enum AcquireStep {
     Reuse(Client)
     Create
-    Wait
     Closed
 }
 
@@ -1087,31 +1186,29 @@ enum AcquireStep {
 pub struct Pool {
     config: Config
     inner: Mutex[PoolInner]
+    /// One `true` for each connection that can still be opened or used. `none` without a limit.
+    free_places: Receiver[bool]?
 
     /// Creates a pool from `config` keeping up to `max_idle` idle connections (at least 1).
     pub fn new(config: Config, max_idle: int) -> Pool {
-        let cap = max_idle.max(1) as usize
-        return Pool(
-            config: config,
-            inner: sync.mutex(PoolInner(
-                idle: [],
-                active: 0,
-                total_created: 0,
-                max_idle: cap,
-                max_open: 0,
-                acquire_timeout_ms: 10000,
-                health_check: false,
-                closed: false,
-            )),
-        )
+        return Pool.with_config(config, PoolConfig.new(max_idle.max(1), 0))
     }
 
     /// Creates a pool from `config` using explicit `PoolConfig` limits, timeout, and health checks.
     pub fn with_config(config: Config, pool_cfg: PoolConfig) -> Pool {
         let max_idle = pool_cfg.max_idle.max(0) as usize
         let max_open = pool_cfg.max_open > 0 ? pool_cfg.max_open as usize : 0usize
+        let mut places: Sender[bool]? = none
+        let mut free_places: Receiver[bool]? = none
+        if max_open > 0 {
+            let all = sync.channel[bool](max_open)
+            for _ in 0..max_open { all.sender.send(true) }
+            places = all.sender
+            free_places = all.receiver
+        }
         return Pool(
             config: config,
+            free_places: free_places,
             inner: sync.mutex(PoolInner(
                 idle: [],
                 active: 0,
@@ -1120,6 +1217,7 @@ pub struct Pool {
                 max_open: max_open,
                 acquire_timeout_ms: pool_cfg.acquire_timeout_ms,
                 health_check: pool_cfg.health_check,
+                places: places,
                 closed: false,
             )),
         )
@@ -1139,61 +1237,43 @@ pub struct Pool {
 
     /// Returns another handle to the same pool for use in another task.
     pub fn share(&self) -> Pool {
-        return Pool(config: self.config.copy(), inner: self.inner.share())
+        let mut free_places: Receiver[bool]? = none
+        if let places = &self.free_places { free_places = places.share() }
+        return Pool(config: self.config.copy(), inner: self.inner.share(), free_places: free_places)
     }
 
     /// Checks out an idle connection or opens a fresh one, respecting `max_open` and `health_check`.
     pub fn acquire(&self) -> Client fails PgError {
-        let start_ns = clock.monotonic_ns()
-        let timeout_ms = self.inner.with_lock(|p| p.acquire_timeout_ms)
         let health_check = self.inner.with_lock(|p| p.health_check)
+        if let places = &self.free_places {
+            let timeout_ms = self.inner.with_lock(|p| p.acquire_timeout_ms)
+            let _ = places.recv_timeout(timeout_ms) else err {
+                when err {
+                    NoSender { fail PgError.local(str("connection pool is closed")) }
+                    _ { fail PgError.local(str("connection pool acquire timed out")) }
+                }
+            }
+        }
 
         while true {
             let step = self.inner.with_lock(|p| {
-                if p.closed {
-                    return AcquireStep.Closed
-                }
-                if p.max_open > 0 && p.active >= p.max_open {
-                    return AcquireStep.Wait
-                }
+                if p.closed { return AcquireStep.Closed }
                 p.active += 1
-                if let conn = p.idle.pop() {
-                    return AcquireStep.Reuse(conn)
-                }
+                if let conn = p.idle.pop() { return AcquireStep.Reuse(conn) }
                 return AcquireStep.Create
             })
 
             when step {
                 Closed { fail PgError.local(str("connection pool is closed")) }
-                Wait {
-                    if timeout_ms >= 0 &&
-                        (clock.monotonic_ns() - start_ns) >= timeout_ms * 1000000
-                    {
-                        fail PgError.local(str("connection pool acquire timed out"))
-                    }
-                    sync.sleep_ms(5)
-                }
                 Reuse(conn) {
                     let mut conn = conn
-                    if !health_check {
-                        return conn
-                    }
-                    let mut healthy = true
-                    conn.ping() else _ { healthy = false }
-                    if healthy {
-                        return conn
-                    }
-                    conn.close()
-                    // Re-try acquiring (release this slot first)
-                    self.inner.update(|p| {
-                        if p.active > 0 { p.active -= 1 }
-                    })
+                    if conn.still_works(health_check) { return conn }
+                    // The next round takes another one.
+                    self.inner.update(|p| { p.active = p.active.saturating_sub(1) })
                 }
                 Create {
                     let conn = Client.connect(&self.config) else err {
-                        self.inner.update(|p| {
-                            if p.active > 0 { p.active -= 1 }
-                        })
+                        self.inner.update(|p| { p.give_back() })
                         fail err
                     }
                     self.inner.update(|p| { p.total_created += 1 })
@@ -1205,20 +1285,18 @@ pub struct Pool {
 
     /// Returns a healthy idle connection to the pool (drops broken, in-transaction, or excess connections).
     pub fn release(&self, conn: Client) {
-        if conn.is_closed() || conn.in_transaction() {
+        // One inside of a transaction or with a channel would surprise the next user.
+        if conn.is_closed() || conn.in_transaction() || conn.is_listening {
             conn.close()
-            self.inner.update(|p| {
-                if p.active > 0 { p.active -= 1 }
-            })
+            self.inner.update(|p| { p.give_back() })
             return
         }
+        let mut conn = conn
+        conn.last_used_ns = clock.monotonic_ns()
         self.inner.update_with(conn, |p, c| {
-            if p.active > 0 { p.active -= 1 }
-            if !p.closed && p.idle.len() < p.max_idle {
-                p.idle.push(c)
-            } else {
-                c.close()
-            }
+            // One too many just goes away. A goodbye to the server would keep everybody waiting here.
+            if !p.closed && p.idle.len() < p.max_idle { p.idle.push(c) }
+            p.give_back()
         })
     }
 
@@ -1226,6 +1304,8 @@ pub struct Pool {
     pub fn close_all(&self) {
         self.inner.update(|p| {
             p.closed = true
+            // Everyone who waits for a place hears of it now.
+            p.places = none
             while true {
                 let c = p.idle.pop() else { break }
                 c.close()

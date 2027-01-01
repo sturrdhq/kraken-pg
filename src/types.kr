@@ -1,5 +1,7 @@
 import { decode_hex, encode_hex } from "std/encoding"
 import "std/json"
+import "std/sync"
+import Shared from "std/sync"
 
 // Standard PostgreSQL built-in type OIDs (pg_type.h).
 /// PostgreSQL type OID for `BOOL` (`16`).
@@ -35,6 +37,9 @@ pub const OID_TEXT_ARRAY: i32 = 1009i32
 /// PostgreSQL type OID for `INT8[]` (`1016`).
 pub const OID_INT8_ARRAY: i32 = 1016i32
 /// PostgreSQL type OID for `VARCHAR` (`1043`).
+pub const OID_VARCHAR_ARRAY: i32 = 1015i32
+pub const OID_FLOAT4_ARRAY: i32 = 1021i32
+pub const OID_FLOAT8_ARRAY: i32 = 1022i32
 pub const OID_VARCHAR: i32 = 1043i32
 /// PostgreSQL type OID for `DATE` (`1082`).
 pub const OID_DATE: i32 = 1082i32
@@ -48,6 +53,7 @@ pub const OID_TIMESTAMPTZ: i32 = 1184i32
 pub const OID_NUMERIC: i32 = 1700i32
 /// PostgreSQL type OID for `UUID` (`2950`).
 pub const OID_UUID: i32 = 2950i32
+pub const OID_UUID_ARRAY: i32 = 2951i32
 /// PostgreSQL type OID for `JSONB` (`3802`).
 pub const OID_JSONB: i32 = 3802i32
 
@@ -125,10 +131,7 @@ pub fn flag(v: bool) -> Param { return Param.Bool(v) }
 
 /// Copies a byte slice into a `BYTEA` query parameter (`Param.Bytes`).
 pub fn bytes(v: &[u8]) -> Param {
-    let mut out: [u8] = []
-    out.reserve(v.len())
-    for b in v { out.push(b) }
-    return Param.Bytes(out)
+    return Param.Bytes(v.copy())
 }
 
 /// Creates a `JSON` or `JSONB` query parameter from raw JSON text `v`.
@@ -435,50 +438,80 @@ pub struct PoolStats {
     pub max_idle: usize
 }
 
-/// A single result row with typed accessors by 0-based column index, column name, or struct `decode[T]`.
-///
-/// ```kraken
-/// import "pg"
-///
-/// struct User {
-///     id: int
-///     name: str
-/// }
-///
-/// fn read_row(row: &pg.Row) fails pg.PgError {
-///     let id = row.int("id") else 0
-///     let name = row.str("name") else ""
-///     let user: User = try row.decode()
-///     print(id, name, user.name)
-/// }
-/// ```
+/// All values of an answer, in one piece of memory as they came from the server. Its rows share it, so a row costs nearly
+/// nothing, and no value is copied before somebody asks for it.
+struct Values {
+    names: [str]
+    oids: [i32]
+    data: [u8]
+    /// For each value of each row, where it starts in `data`: its length in 4 bytes, and then its text.
+    at: [usize]
+}
+
+/// One row of an answer. Values are read with their number or their name: `row.int("id")`, `row.str("name")`.
 pub struct Row {
-    pub columns: [str]
-    pub values: [str?]
-    pub type_oids: [i32]
+    all: Shared[Values]
+    /// The place of its first value in `all.at`.
+    first: usize
 
-    /// Returns the number of columns in this row.
-    pub fn len(&self) -> usize { return self.values.len() }
+    /// Makes a row by hand, for tests. Values without a type are text.
+    pub fn of(columns: &[&str], values: &[str?], type_oids: &[i32]) -> Row {
+        let mut names: [str] = []
+        let mut oids: [i32] = []
+        let mut data: [u8] = []
+        let mut at: [usize] = []
+        for i, name in columns {
+            names.push(name.copy())
+            oids.push(i < type_oids.len() ? type_oids[i] : OID_TEXT)
+            at.push(data.len())
+            let value: &str? = if i < values.len() {
+                if let v = &values[i] { v } else { none }
+            } else {
+                none
+            }
+            if let v = value {
+                push_i32_be(&mut data, v.len() as i32)
+                data.extend(v.bytes())
+            } else {
+                push_i32_be(&mut data, -1i32)
+            }
+        }
+        return Row(all: sync.shared(Values(names: names, oids: oids, data: data, at: at)), first: 0)
+    }
 
-    /// Returns `true` when this row contains no columns.
-    pub fn is_empty(&self) -> bool { return self.values.is_empty() }
+    pub fn len(&self) -> usize { return self.all.get().names.len() }
+
+    pub fn is_empty(&self) -> bool { return self.all.get().names.is_empty() }
+
+    /// The names of the columns.
+    pub fn columns(&self) -> &[str] from self { return &self.all.get().names }
+
+    /// The number that PostgreSQL has for the type of a column, such as `OID_INT8`. 0 if there is no such column.
+    pub fn type_oid(&self, idx: usize) -> i32 {
+        let oids = &self.all.get().oids
+        return idx < oids.len() ? oids[idx] : 0i32
+    }
+
+    fn cell(&self, idx: usize) -> &[u8]? from self {
+        let all = self.all.get()
+        if idx >= all.names.len() { return none }
+        let at = all.at[self.first + idx]
+        let len = all.data.read_u32_be(at)
+        if len == u32.max { return none }
+        return all.data[at + 4..at + 4 + len as usize]
+    }
 
     /// Returns the 0-based index of the first column named `name`, or `none` if absent.
     pub fn index_of(&self, name: &str) -> usize? {
-        let mut i = 0usize
-        while i < self.columns.len() {
-            if self.columns[i] == name {
-                return i
-            }
-            i += 1
+        for i, known in &self.all.get().names {
+            if known == name { return i }
         }
         return none
     }
 
     /// Returns `true` if column `idx` is out of bounds or holds SQL `NULL`.
     pub fn is_null(&self, idx: usize) -> bool {
-        let cell = self.values.get(idx) else { return true }
-        return cell.is_none()
+        return self.cell(idx).is_none()
     }
 
     /// Returns `true` if column `name` is missing or holds SQL `NULL`.
@@ -489,9 +522,8 @@ pub struct Row {
 
     /// Borrows the raw text value at 0-based column `idx`, or `none` if missing or `NULL`.
     pub fn get_str(&self, idx: usize) -> &str? from self {
-        let cell = self.values.get(idx) else { return none }
-        if let val = cell { return val }
-        return none
+        let cell = self.cell(idx) else { return none }
+        return cell.text()
     }
 
     /// Borrows the raw text value of column `name`, or `none` if missing or `NULL`.
@@ -662,25 +694,77 @@ pub struct Row {
 
     /// Converts this row to a typed `json.Json` object using each column's PostgreSQL type OID.
     pub fn to_json(&self) -> json.Json {
+        let all = self.all.get()
         let mut members: [json.Member] = []
-        members.reserve(self.columns.len())
-        let mut i = 0usize
-        while i < self.columns.len() && i < self.values.len() {
-            let oid = i < self.type_oids.len() ? self.type_oids[i] : OID_TEXT
-            let jval = cell_to_json(self.get_str(i), oid)
-            members.push(json.Member(name: self.columns[i].copy(), value: jval))
-            i += 1
+        members.reserve(all.names.len())
+        for i, name in &all.names {
+            members.push(json.Member(
+                name: name.copy(),
+                value: cell_to_json(self.get_str(i), all.oids[i]),
+            ))
         }
         return json.Json.Object(members)
     }
 
     /// Decodes this row directly into any plain Kraken struct `T` whose field names match the columns.
     pub fn decode[T](&self) -> T fails PgError {
-        let text = self.to_json().to_text()
-        let out: T = json.parse(&text) else err {
+        let mut space: [u8] = []
+        return try self.decode_with(&json_names(self.columns()), &mut space)
+    }
+
+    /// Writes the row as JSON into `space` and reads the value out of it. For many rows, the same memory is used again.
+    fn decode_with[T](&self, names: &[str], space: &mut [u8]) -> T fails PgError {
+        space.clear()
+        let all = self.all.get()
+        for i, name in names {
+            space.extend(name.bytes())
+            push_json_cell(space, self.get_str(i), all.oids[i])
+        }
+        space.extend((all.names.is_empty() ? "{}" : "}").bytes())
+        let out: T = json.parse(space.text() else "") else err {
             fail PgError.local(f"failed to decode row: {err}")
         }
         return out
+    }
+}
+
+/// What comes before each value of a row in JSON: `{"id":`, then `,"name":`.
+fn json_names(columns: &[str]) -> [str] {
+    let mut out: [str] = []
+    for i, name in columns {
+        let start = i == 0 ? "{" : ","
+        out.push(f"{start}{json.stringify(name)}:")
+    }
+    return out
+}
+
+/// Puts `text` in quotes. Nearly none has a letter that needs care.
+fn push_json_text(out: &mut [u8], text: &str) {
+    for b in text.bytes() {
+        if b < 0x20 || b == '"' || b == '\\' {
+            out.extend(json.stringify(&text).bytes())
+            return
+        }
+    }
+    out.push('"')
+    out.extend(text.bytes())
+    out.push('"')
+}
+
+/// The same as `cell_to_json(cell, oid).to_text()`, but without a `Json` in between where that isn't needed.
+fn push_json_cell(out: &mut [u8], cell: &str?, oid: i32) {
+    let s = cell else {
+        out.extend("null".bytes())
+        return
+    }
+    if oid == OID_TEXT || oid == OID_VARCHAR {
+        push_json_text(out, s)
+    } else if oid == OID_INT2 || oid == OID_INT4 || oid == OID_INT8 || oid == OID_OID {
+        out.extend(s.bytes())
+    } else if oid == OID_BOOL {
+        out.extend((s == "t" ? "true" : "false").bytes())
+    } else {
+        out.extend(cell_to_json(s, oid).to_text().bytes())
     }
 }
 
@@ -710,6 +794,22 @@ fn cell_to_json(cell: &str?, oid: i32) -> json.Json {
             }
             return json.Json.Array(items)
         }
+    } else if oid == OID_FLOAT4_ARRAY || oid == OID_FLOAT8_ARRAY {
+        if let arr = parse_pg_array(s) {
+            let mut items: [json.Json] = []
+            for el in &arr {
+                if let v = el {
+                    if let n = v.parse_float() {
+                        items.push(json.Json.Num(n))
+                    } else {
+                        items.push(json.Json.Str(v.copy()))
+                    }
+                } else {
+                    items.push(json.Json.Null)
+                }
+            }
+            return json.Json.Array(items)
+        }
     } else if oid == OID_BOOL_ARRAY {
         if let arr = parse_pg_array(s) {
             let mut items: [json.Json] = []
@@ -726,7 +826,7 @@ fn cell_to_json(cell: &str?, oid: i32) -> json.Json {
             }
             return json.Json.Array(items)
         }
-    } else if oid == OID_TEXT_ARRAY {
+    } else if oid == OID_TEXT_ARRAY || oid == OID_VARCHAR_ARRAY || oid == OID_UUID_ARRAY {
         if let arr = parse_pg_array(s) {
             let mut items: [json.Json] = []
             for el in &arr {
@@ -762,9 +862,10 @@ pub struct QueryResult {
     pub fn decode[T](&self) -> [T] fails PgError {
         let mut out: [T] = []
         out.reserve(self.rows.len())
-        for row in &self.rows {
-            out.push(try row.decode())
-        }
+        let mut space: [u8] = []
+        let mut names: [str] = []
+        if let row = self.rows.first() { names = json_names(row.columns()) }
+        for row in &self.rows { out.push(try row.decode_with(&names, &mut space)) }
         return out
     }
 }
@@ -949,4 +1050,56 @@ pub fn parse_command_tag_count(tag: &str) -> int {
         return last.parse_int() else 0
     }
     return 0
+}
+
+/// Collects the rows of one answer.
+struct RowReader {
+    values: Values
+    rows: usize
+
+    fn new(columns: &[Column]) -> RowReader {
+        let mut names: [str] = []
+        let mut oids: [i32] = []
+        for c in columns {
+            names.push(c.name.copy())
+            oids.push(c.type_oid)
+        }
+        return RowReader(values: Values(names: names, oids: oids, data: [], at: []), rows: 0)
+    }
+
+    /// Adds the row of one message. Each value is looked at here, so that nobody later gets less than what was there.
+    fn add(&mut self, body: &[u8]) fails PgError {
+        let width = self.values.names.len()
+        if body.len() < 2 || body.read_u16_be(0) as usize != width {
+            fail PgError.local(f"a row doesn't have the {width} values that were announced")
+        }
+        let base = self.values.data.len()
+        let mut pos = 2usize
+        for i in 0..width {
+            if body.len() - pos < 4 { fail PgError.local(str("a row ends too early")) }
+            self.values.at.push(base + pos - 2)
+            let len = body.read_u32_be(pos)
+            pos += 4
+            if len == u32.max { continue }
+            if body.len() - pos < len as usize { fail PgError.local(str("a row ends too early")) }
+            let end = pos + len as usize
+            if body[pos..end].text().is_none() {
+                fail PgError.local(
+                    f"column '{self.values.names[i]}' isn't UTF-8 text: cast it to bytea to read it",
+                )
+            }
+            pos = end
+        }
+        self.values.data.extend(body[2..])
+        self.rows += 1
+    }
+
+    fn finish(self, out: &mut [Row]) {
+        let count = self.rows
+        if count == 0 { return }
+        let width = self.values.names.len()
+        let all = sync.shared(self.values)
+        out.reserve(count)
+        for i in 0..count { out.push(Row(all: all.share(), first: i * width)) }
+    }
 }

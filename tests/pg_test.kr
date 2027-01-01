@@ -340,7 +340,10 @@ test "Row typed accessors decode scalars, bytea, json, arrays, and NULLs" {
             str("tags"),
             str("note"),
         ],
-    )
+    ) else err {
+        assert(false, err.display())
+        return
+    }
     assert(row.len() == 10)
     assert((row.col_int("n") else 0) == -42)
     assert((row.col_str("name") else "") == "Ada")
@@ -1168,7 +1171,7 @@ test "live PG: SQL injection safety, empty string vs NULL, query_opt, and query_
     let mut no_rows_err = false
     let _ = db.query_one("SELECT id FROM kr_pg_inj_t WHERE val = $1", &[pg.text("nope")]) else _ {
         no_rows_err = true
-        pg.Row(columns: [], values: [], type_oids: [])
+        pg.Row.of(&[], &[], &[])
     }
     assert(no_rows_err)
 
@@ -1744,10 +1747,10 @@ test "pg.val converts plain Kraken values and Row.decode decodes structs" {
     assert((pg.encode_param_text(&pg.val([1, 2, 3])) else "") == "{1,2,3}")
     assert((pg.encode_param_text(&pg.val(["a", "b"])) else "") == "{\"a\",\"b\"}")
 
-    let row = pg.Row(
-        columns: [str("id"), str("name"), str("age"), str("active"), str("tags")],
-        values: [str("7"), str("Ada"), str("36"), str("t"), str("{\"admin\",\"dev\"}")],
-        type_oids: [pg.OID_INT4, pg.OID_TEXT, pg.OID_INT4, pg.OID_BOOL, pg.OID_TEXT_ARRAY],
+    let row = pg.Row.of(
+        &["id", "name", "age", "active", "tags"],
+        &[str("7"), str("Ada"), str("36"), str("t"), str("{\"admin\",\"dev\"}")],
+        &[pg.OID_INT4, pg.OID_TEXT, pg.OID_INT4, pg.OID_BOOL, pg.OID_TEXT_ARRAY],
     )
     assert((row.int("id") else 0) == 7)
     assert((row.str("name") else "") == "Ada")
@@ -1848,4 +1851,311 @@ test "live PG: everyday API (pg.val, query_as, one_as, find_as, tx commit/rollba
     pool.close_all()
 
     let _ = db.exec("DROP TABLE kr_pg_simple_t") else 0
+}
+
+/// Starts a server that answers each message of the client with the next of `answers`.
+fn scripted(answers: [[u8]]) -> u16 {
+    let listener = net.TcpListener.bind("127.0.0.1", 0) else _ { return 0u16 }
+    let port = listener.port()
+    sync.spawn(|| {
+        let mut stream = listener.accept(3000) else _ { return }
+        for answer in &answers {
+            let mut got: [u8] = []
+            let n = stream.read(&mut got, 65536, 3000) else _ { return }
+            if n == 0 { return }
+            stream.write_all(answer, 3000) else _ { return }
+        }
+        // Keeps the connection open until the client goes away.
+        let mut rest: [u8] = []
+        let _ = stream.read(&mut rest, 65536, 3000) else 0usize
+    })
+    return port
+}
+
+fn auth_message(code: i32, rest: &[u8]) -> [u8] {
+    let mut body: [u8] = []
+    pg.push_i32_be(&mut body, code)
+    body.extend(rest)
+    let mut out: [u8] = []
+    pg.push_framed(&mut out, 'R', &body)
+    return out
+}
+
+fn connect_error(cfg: &pg.Config) -> str {
+    let client = pg.Client.connect(cfg) else err { return err.display() }
+    client.close()
+    return str("no error")
+}
+
+test "a server that leaves out its proof of the password is refused" {
+    let mut ok = auth_message(0i32, &[])
+    pg.push_framed(&mut ok, 'Z', &['I'])
+    let port = scripted([auth_message(10i32, "SCRAM-SHA-256\0\0".bytes()), ok])
+    let cfg = pg.Config
+        .new("127.0.0.1", port, "u", "d")
+        .with_password("p")
+        .with_ssl(pg.SslMode.Disable)
+    let err = connect_error(&cfg)
+    assert(err.contains("didn't prove"), err)
+}
+
+test "the password isn't sent as plain text when encryption was only preferred" {
+    let port = scripted([['N'], auth_message(3i32, &[])])
+    let cfg = pg.Config.new("127.0.0.1", port, "u", "d").with_password("p")
+    let err = connect_error(&cfg)
+    assert(err.contains("isn't encrypted"), err)
+}
+
+test "a NUL byte in a name can't add anything to the first message" {
+    let port = scripted([auth_message(0i32, &[])])
+    let cfg = pg.Config
+        .new("127.0.0.1", port, "u", "d")
+        .with_ssl(pg.SslMode.Disable)
+        .with_app_name("a\0options\0-c x=y")
+    let err = connect_error(&cfg)
+    assert(err.contains("NUL"), err)
+}
+
+test "addresses: an @ in the password, IPv6, unknown encryption settings, and no password in an error" {
+    let a = pg.Config.parse_url("postgres://me:p@ss@db.local:7000/app") else err {
+        assert(false, err)
+        return
+    }
+    assert(a.host == "db.local")
+    assert((a.password else "") == "p@ss")
+    let b = pg.Config.parse_url(
+        "postgres://me@[::1]:7001/app?connect_timeout=9000000000000000000",
+    ) else err {
+        assert(false, err)
+        return
+    }
+    assert(b.host == "::1")
+    assert(b.port == 7001)
+    for bad in [
+        "http://me:secret@db", "postgres://me:secret@", "postgres://me:secret@[::1",
+        "postgres://me:secret@db/app?sslrootcert=/a.pem",
+        "postgres://me:secret@db/app?ssl_mode=require",
+    ] {
+        let cfg = pg.Config.parse_url(bad) else err {
+            assert(!err.contains("secret"), err)
+            continue
+        }
+        assert(false, cfg.host.copy())
+    }
+}
+
+test "a broken row is an error, not a row with less in it" {
+    let names = [str("a"), str("b")]
+    let bodies: [[u8]] = [
+        [],
+        [0u8, 1u8],
+        [0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 'x'],
+        [0u8, 2u8, 0u8, 0u8, 0u8, 9u8, 'x'],
+        [0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 0xFFu8, 0u8, 0u8, 0u8, 0u8],
+        [0u8, 2u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8, 0u8, 0u8, 0u8, 0u8],
+    ]
+    for body in &bodies {
+        let row = pg.parse_data_row(body, &names) else _ { continue }
+        assert(false, f"{body} gave {row.len()} values")
+    }
+}
+
+fn open_live() -> pg.Client? {
+    let cfg = live_config() else { return none }
+    let client = pg.Client.connect(&cfg) else err {
+        assert(false, err.display())
+        return none
+    }
+    return client
+}
+
+test "live PG: a commit after an error says that nothing was saved" {
+    let mut db = open_live() else { return }
+    db.begin() else err { assert(false, err.display()) }
+    assert(db.exec("SELECT 1/0") else _ { -1 } == -1)
+    let mut said = str("")
+    db.commit() else err { said = err.display() }
+    assert(said.contains("nothing was saved"), said)
+    assert(!db.in_transaction())
+    // The same if the program goes on after an error inside of `tx`.
+    let out = db.tx(|c| {
+        let _ = c.exec("SELECT 1/0") else 0
+        return 1
+    }) else -1
+    assert(out == -1)
+    db.begin() else err { assert(false, err.display()) }
+    let mut twice = str("")
+    db.begin() else err { twice = err.display() }
+    assert(twice.contains("already open"), twice)
+    db.rollback() else err { assert(false, err.display()) }
+}
+
+test "live PG: a transaction inside of a transaction can fail alone" {
+    let mut db = open_live() else { return }
+    let _ = db.exec("CREATE TEMP TABLE kr_inner (n int)") else 0
+    let out = db.tx(|c| {
+        let _ = try c.exec("INSERT INTO kr_inner VALUES (1)")
+        let _ = c.tx(|d| {
+            let _ = try d.exec("INSERT INTO kr_inner VALUES (2)")
+            return try d.exec("SELECT 1/0")
+        }) else 0
+        let _ = try c.tx(|d| try d.exec("INSERT INTO kr_inner VALUES (3)"))
+        return 0
+    }) else err {
+        assert(false, err.display())
+        return
+    }
+    assert(out == 0)
+    assert((db.int("SELECT sum(n)::int8 FROM kr_inner", &[]) else _ { 0 }) == 4)
+}
+
+test "live PG: what PostgreSQL can't take is refused here, and the connection stays usable" {
+    let mut db = open_live() else { return }
+    let mut said = str("")
+    let _ = db.exec("SELECT 1\0; DROP TABLE x") else err {
+        said = err.display()
+        0
+    }
+    assert(said.contains("NUL"), said)
+    let mut many: [pg.Param] = []
+    for i in 0..65536 { many.push(pg.num(i)) }
+    let _ = db.query("SELECT 1", &many) else err {
+        said = err.display()
+        return_empty()
+    }
+    assert(said.contains("65535"), said)
+    assert((db.int("SELECT 7", &[]) else _ { 0 }) == 7)
+}
+
+fn return_empty() -> pg.QueryResult {
+    return pg.QueryResult(columns: [], rows: [], command_tag: str(""), rows_affected: 0)
+}
+
+test "live PG: COPY in the wrong function is an error at once" {
+    let mut db = open_live() else { return }
+    let _ = db.exec("CREATE TEMP TABLE kr_copy (n int)") else 0
+    let mut said = str("")
+    let _ = db.copy_in("SELECT 1", "1\n".bytes()) else err {
+        said = err.display()
+        0
+    }
+    assert(said.contains("takes no data"), said)
+    let _ = db.copy_out("SELECT 1") else err {
+        said = err.display()
+        []
+    }
+    assert(said.contains("gives no data"), said)
+    let _ = db.exec("COPY kr_copy TO STDOUT") else err {
+        said = err.display()
+        0
+    }
+    assert(said.contains("copy_out"), said)
+    assert((db.copy_in("COPY kr_copy FROM STDIN", "1\n2\n".bytes()) else _ { 0 }) == 2)
+    let _ = db.exec("COPY kr_copy FROM STDIN") else err {
+        said = err.display()
+        0
+    }
+    assert(said.contains("copy_in"), said)
+    assert(db.is_closed())
+    let _ = db.exec("SELECT 1") else err {
+        said = err.display()
+        0
+    }
+    assert(said.contains("make a new one"), said)
+}
+
+test "live PG: a batch with more answers than fit into the network, and with an error in the middle" {
+    let mut db = open_live() else { return }
+    let mut batch = pg.Batch.new()
+    for i in 0..3000 {
+        batch.push("SELECT $1::int8 AS n, repeat('x', 5000) AS filler", &[pg.num(i)])
+    }
+    let results = db.exec_batch(&batch) else err {
+        assert(false, err.display())
+        return
+    }
+    assert(results.len() == 3000)
+    for i, res in &results { assert((res.rows[0].int("n") else -1) == i as int) }
+
+    let _ = db.exec("CREATE TEMP TABLE kr_batch (n int)") else 0
+    let mut bad = pg.Batch.new()
+    for i in 0..1000 {
+        bad.push(
+            i == 500 ?
+                "INSERT INTO kr_batch VALUES ($1::int / 0)" :
+                "INSERT INTO kr_batch VALUES ($1)",
+            &[pg.num(i)],
+        )
+    }
+    let mut said = str("")
+    let _ = db.exec_batch(&bad) else err {
+        said = err.code.copy()
+        []
+    }
+    assert(said == "22012", said)
+    assert((db.int("SELECT count(*) FROM kr_batch", &[]) else _ { -1 }) == 0)
+}
+
+test "live PG: after the server has ended a connection, the reason is there and the pool makes a new one" {
+    let cfg = live_config() else { return }
+    let mut db = open_live() else { return }
+    let _ = db.exec("SELECT pg_terminate_backend(pg_backend_pid())") else err {
+        assert(err.code == "57P01", err.display())
+        0
+    }
+    assert(db.is_closed())
+
+    let pool = pg.Pool.with_config(cfg.copy(), pg.PoolConfig.new(2, 2))
+    let first = pool.acquire() else err {
+        assert(false, err.display())
+        return
+    }
+    let pid = first.backend_pid
+    pool.release(first)
+    let mut other = open_live() else { return }
+    let _ = other.query("SELECT pg_terminate_backend($1)", &[pg.num(pid as int)]) else err {
+        assert(false, err.display())
+        return
+    }
+    sync.sleep_ms(200)
+    let mut second = pool.acquire() else err {
+        assert(false, err.display())
+        return
+    }
+    assert(second.backend_pid != pid)
+    assert((second.int("SELECT 1", &[]) else _ { 0 }) == 1)
+    second.listen("kr_news") else err { assert(false, err.display()) }
+    pool.release(second)
+    assert(pool.idle_count() == 0)
+}
+
+test "live PG: who waits for a place in the pool gets it as soon as it is free, and hears when the pool closes" {
+    let cfg = live_config() else { return }
+    let pool = pg.Pool.with_config(cfg, pg.PoolConfig.new(1, 1).with_acquire_timeout(3000))
+    let taken = pool.acquire() else err {
+        assert(false, err.display())
+        return
+    }
+    let other = pool.share()
+    let waits = sync.spawn(|| {
+        let mut conn = other.acquire() else _ { return -1 }
+        let n = conn.int("SELECT 5", &[]) else -1
+        other.release(conn)
+        return n
+    })
+    sync.sleep_ms(50)
+    pool.release(taken)
+    assert(waits.wait() == 5)
+    let again = pool.acquire() else _ { return }
+    let third = pool.share()
+    let waits_too = sync.spawn(|| {
+        let conn = third.acquire() else err { return err.display() }
+        third.release(conn)
+        return str("got one")
+    })
+    sync.sleep_ms(50)
+    pool.close_all()
+    let heard = waits_too.wait()
+    assert(heard.contains("closed"), heard)
+    pool.release(again)
 }

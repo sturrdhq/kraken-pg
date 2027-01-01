@@ -45,3 +45,15 @@ fn main() fails pg.PgError {
 
 - **Simple front door:** `pg.connect(url)`, `pg.pool(url)`, `pg.val(any_value)`, `db.all`/`one`/`first`/`run`/`int`/`text`/`bool`, direct struct decoding (`query_as[T]`, `one_as[T]`, `find_as[T]`, `row.decode[T]`), short row getters (`row.str`/`int`/`float`/`bool`), `db.tx(|tx| ...)` with automatic commit/rollback, `pool.with_conn(|db| ...)`, and automatic closing.
 - **Full PostgreSQL v3.0 protocol:** TLS (`SSLRequest` + system or custom CA PEM), `SCRAM-SHA-256` / `MD5` / `Cleartext` / `Trust`, named/auto prepared statements, pipelined `Batch`, isolation levels and savepoints, `LISTEN`/`NOTIFY`, bulk `COPY IN`/`COPY OUT`, out-of-band `CancelToken`, 1D arrays, JSON/JSONB, and bounded `Pool`.
+
+## Good to know
+
+- **A commit can't fail in silence.** If a command in a transaction had an error, PostgreSQL rolls everything back at the `COMMIT`. `commit()` and `tx` then give an error. A `tx` inside of a `tx` becomes a savepoint, so it can fail alone.
+- **Encryption.** With `sslmode=require`, the certificate of the server is always checked. With `prefer`, which is the default, a server without encryption is accepted, but the password is never sent to it as plain text.
+- **Rows share their memory.** All values of an answer stay in one piece, and are only turned into a number or a text when you ask for them. So reading values by hand with `row.int("id")` is faster than `query_as`.
+- **`numeric` comes as text**, because a `float` can't hold all its digits. Write `sum(price)::float8` to get a `float`.
+- **The pool** doesn't keep a connection that is inside a transaction or listens to a channel. Settings changed with `SET` stay, so use `SET LOCAL` in a transaction.
+
+## License
+
+[MIT](LICENSE)
