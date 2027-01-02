@@ -52,7 +52,8 @@ fn main() fails pg.PgError {
 - **Encryption.** With `sslmode=require`, the certificate of the server is always checked. With `prefer`, which is the default, a server without encryption is accepted, but the password is never sent to it as plain text.
 - **Rows share their memory.** All values of an answer stay in one piece, and are only turned into a number or a text when you ask for them. So reading values by hand with `row.int("id")` is faster than `query_as`.
 - **`numeric` comes as text**, because a `float` can't hold all its digits. Write `sum(price)::float8` to get a `float`.
-- **The pool** doesn't keep a connection that is inside a transaction or listens to a channel. Settings changed with `SET` stay, so use `SET LOCAL` in a transaction.
+- **Bytes and JSON lists** need their own functions, because `pg.val` can't see what the column is: `pg.bytes(&data)` for `bytea`, and `pg.json_val` or `pg.json_str` for a list in a `json` or `jsonb` column.
+- **The pool** doesn't keep a connection that is inside a transaction or listens to a channel. Settings changed with `SET` stay, so use `SET LOCAL` in a transaction. A place in the pool comes back by itself after a panic, or when a connection goes away without `release`.
 
 ## License
 

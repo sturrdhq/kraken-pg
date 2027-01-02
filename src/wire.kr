@@ -50,7 +50,6 @@ pub fn push_cstr(out: &mut [u8], text: &str) {
     out.push(0u8)
 }
 
-/// Appends a tagged PostgreSQL v3.0 frontend message (`tag`, 4-byte inclusive length, `body`) to `out`.
 /// Starts a message. Its length is only known at the end, when `end_frame` puts it in.
 fn begin_frame(out: &mut [u8], tag: u8) -> usize {
     out.push(tag)
@@ -64,6 +63,7 @@ fn end_frame(out: &mut [u8], at: usize) {
     out.write_u32_be(at, len)
 }
 
+/// Appends a tagged PostgreSQL v3.0 frontend message (`tag`, 4-byte inclusive length, `body`) to `out`.
 pub fn push_framed(out: &mut [u8], tag: u8, body: &[u8]) {
     out.push(tag)
     push_i32_be(out, (body.len() + 4) as i32)
@@ -168,6 +168,7 @@ pub fn push_bind(out: &mut [u8], portal_name: &str, stmt_name: &str, params: &[P
         when p {
             // The two that can be large, without a copy in between.
             Text(s) | Json(s) { push_sized(out, s.bytes()) }
+            IntArray(vals) { push_sized(out, marked_int_array(vals).bytes()) }
             _ {
                 if let text_val = encode_param_text(p) {
                     push_sized(out, text_val.bytes())
@@ -179,6 +180,15 @@ pub fn push_bind(out: &mut [u8], portal_name: &str, stmt_name: &str, params: &[P
     }
     push_i16_be(out, 0i16)
     end_frame(out, at)
+}
+
+/// `{1,2}` is also a text that a `bytea` column takes as it is, so `pg.val(bytes)` in place of `pg.bytes(&bytes)` would save
+/// that text and not the bytes. A `\` before a digit changes nothing in an array, but is an error in a `bytea`.
+fn marked_int_array(vals: &[int]) -> str {
+    let plain = encode_pg_int_array(vals)
+    let end = plain.find(",") else plain.len() - 1
+    if vals.is_empty() { return plain }
+    return f"{plain[..end - 1]}\\{plain[end - 1..]}"
 }
 
 fn push_sized(out: &mut [u8], data: &[u8]) {

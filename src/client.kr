@@ -115,6 +115,8 @@ pub struct Client {
     next_stmt_id: int
     next_savepoint: int
     notifications: [Notification]
+    /// Its place in the pool that it comes from. That gets it back when this connection goes away, however that happens.
+    place: Place?
 
     /// Connects using a `postgres://` or `postgresql://` URL.
     pub fn connect_url(url: &str) -> Client fails PgError {
@@ -148,6 +150,7 @@ pub struct Client {
             next_stmt_id: 1,
             next_savepoint: 1,
             notifications: [],
+            place: none,
         )
 
         for part in [&cfg.user, &cfg.database, &cfg.application_name] { try refuse_nul(part) }
@@ -338,11 +341,12 @@ pub struct Client {
         return try self.read_prepare_result(name, sql)
     }
 
-    /// Creates a prepared statement with an auto-generated unique name (`kr_stmt_1`, ...).
+    /// Creates a prepared statement with an auto-generated name. No other connection of the server has the same one, so a
+    /// `Statement` that is used with the wrong connection is an error and doesn't run something else.
     pub fn prepare_auto(&mut self, sql: &str) -> Statement fails PgError {
         let id = self.next_stmt_id
         self.next_stmt_id += 1
-        let name = f"kr_stmt_{id}"
+        let name = f"kr_stmt_{self.backend_pid}_{id}"
         return try self.prepare(&name, sql)
     }
 
@@ -482,7 +486,11 @@ pub struct Client {
             fail err
         }
         if is_inner {
-            try self.release_savepoint(&name)
+            self.release_savepoint(&name) else err {
+                // A command had failed, but `body` went on. Only this part is lost, so the outer one can go on too.
+                self.rollback_to(&name) else _ {}
+                fail err
+            }
         } else if self.in_transaction() {
             try self.commit()
         }
@@ -693,6 +701,7 @@ pub struct Client {
         let mut scram_first: ScramFirst? = none
         let mut scram_final: ScramFinal? = none
         let mut is_proven = false
+        let mut is_let_in = false
 
         while true {
             let tag = try self.next_answer()
@@ -713,6 +722,7 @@ pub struct Client {
                             "the server didn't prove that it knows the password, so this may be another server",
                         ))
                     }
+                    is_let_in = true
                 } else if auth_code == 3 {
                     // AuthenticationCleartextPassword
                     let pw = &cfg.password else {
@@ -804,6 +814,12 @@ pub struct Client {
                     self.backend_secret = read_i32_be(&msg.body, 4)
                 }
             } else if msg.tag == 'Z' {
+                if !is_let_in {
+                    self.is_broken = true
+                    fail PgError.local(str(
+                        "the server says that it is ready, but it hasn't let us in",
+                    ))
+                }
                 self.note_ready()
                 return
             } else if msg.tag == 'E' {
@@ -933,6 +949,12 @@ pub struct Client {
                 }
             } else if tag == 'G' || tag == 'W' {
                 fail self.ends_in_copy()
+            } else if tag == 'H' {
+                if first_err.is_none() {
+                    first_err = PgError.local(str(
+                        "a COPY that gives data can't be in a batch: use `copy_out`",
+                    ))
+                }
             } else if tag == 'Z' {
                 self.note_ready()
                 break
@@ -955,13 +977,15 @@ pub struct Client {
     /// Whether a connection that nobody has used for a while can be used again. The server may have ended it since. That can
     /// be seen here without asking it. Only for one that has been idle for long, `asks` sends it a question too.
     fn still_works(&mut self, asks: bool) -> bool {
+        // Something that belongs to no question could be taken for the answer to the next one.
+        if self.buf.len() > self.pos { return false }
         let mut is_ready = true
         self.io.wait(0) else _ { is_ready = false }
         let idle_ns = clock.monotonic_ns() - self.last_used_ns
         if !is_ready && !(asks && idle_ns > 1000000000) { return true }
         // Something is there: news, or the end.
-        self.ping() else _ { return false }
-        return true
+        let answer = self.query_scalar_int("SELECT 1", &[]) else _ { return false }
+        return answer == 1 && self.buf.len() == self.pos
     }
 
     /// Remembers the state of the transaction that `ReadyForQuery` tells.
@@ -1162,6 +1186,14 @@ struct PoolInner {
     }
 }
 
+/// One of the connections that a pool can have open at the same time. It goes back by itself, also when a task ends with a
+/// panic, or when somebody forgets `release`.
+struct Place {
+    inner: Mutex[PoolInner]
+
+    auto fn close(self) { self.inner.update(|p| { p.give_back() }) }
+}
+
 enum AcquireStep {
     Reuse(Client)
     Create
@@ -1255,10 +1287,11 @@ pub struct Pool {
             }
         }
 
+        self.inner.update(|p| { p.active += 1 })
+        let place = Place(inner: self.inner.share())
         while true {
             let step = self.inner.with_lock(|p| {
                 if p.closed { return AcquireStep.Closed }
-                p.active += 1
                 if let conn = p.idle.pop() { return AcquireStep.Reuse(conn) }
                 return AcquireStep.Create
             })
@@ -1267,16 +1300,16 @@ pub struct Pool {
                 Closed { fail PgError.local(str("connection pool is closed")) }
                 Reuse(conn) {
                     let mut conn = conn
-                    if conn.still_works(health_check) { return conn }
+                    if conn.still_works(health_check) {
+                        conn.place = place
+                        return conn
+                    }
                     // The next round takes another one.
-                    self.inner.update(|p| { p.active = p.active.saturating_sub(1) })
                 }
                 Create {
-                    let conn = Client.connect(&self.config) else err {
-                        self.inner.update(|p| { p.give_back() })
-                        fail err
-                    }
+                    let mut conn = try Client.connect(&self.config)
                     self.inner.update(|p| { p.total_created += 1 })
+                    conn.place = place
                     return conn
                 }
             }
@@ -1285,18 +1318,19 @@ pub struct Pool {
 
     /// Returns a healthy idle connection to the pool (drops broken, in-transaction, or excess connections).
     pub fn release(&self, conn: Client) {
+        let mut conn = conn
+        // It goes back at the end of this function, when the connection is there for the next one.
+        let _place = conn.place.take()
         // One inside of a transaction or with a channel would surprise the next user.
         if conn.is_closed() || conn.in_transaction() || conn.is_listening {
             conn.close()
-            self.inner.update(|p| { p.give_back() })
             return
         }
-        let mut conn = conn
         conn.last_used_ns = clock.monotonic_ns()
+        conn.timeout_ms = self.config.timeout_ms
         self.inner.update_with(conn, |p, c| {
             // One too many just goes away. A goodbye to the server would keep everybody waiting here.
             if !p.closed && p.idle.len() < p.max_idle { p.idle.push(c) }
-            p.give_back()
         })
     }
 

@@ -36,10 +36,13 @@ pub const OID_INT4_ARRAY: i32 = 1007i32
 pub const OID_TEXT_ARRAY: i32 = 1009i32
 /// PostgreSQL type OID for `INT8[]` (`1016`).
 pub const OID_INT8_ARRAY: i32 = 1016i32
-/// PostgreSQL type OID for `VARCHAR` (`1043`).
+/// PostgreSQL type OID for `VARCHAR[]` (`1015`).
 pub const OID_VARCHAR_ARRAY: i32 = 1015i32
+/// PostgreSQL type OID for `FLOAT4[]` (`1021`).
 pub const OID_FLOAT4_ARRAY: i32 = 1021i32
+/// PostgreSQL type OID for `FLOAT8[]` (`1022`).
 pub const OID_FLOAT8_ARRAY: i32 = 1022i32
+/// PostgreSQL type OID for `VARCHAR` (`1043`).
 pub const OID_VARCHAR: i32 = 1043i32
 /// PostgreSQL type OID for `DATE` (`1082`).
 pub const OID_DATE: i32 = 1082i32
@@ -53,6 +56,7 @@ pub const OID_TIMESTAMPTZ: i32 = 1184i32
 pub const OID_NUMERIC: i32 = 1700i32
 /// PostgreSQL type OID for `UUID` (`2950`).
 pub const OID_UUID: i32 = 2950i32
+/// PostgreSQL type OID for `UUID[]` (`2951`).
 pub const OID_UUID_ARRAY: i32 = 2951i32
 /// PostgreSQL type OID for `JSONB` (`3802`).
 pub const OID_JSONB: i32 = 3802i32
@@ -177,8 +181,21 @@ pub fn bool_array(vals: &[bool]) -> Param {
 ///     )
 /// }
 /// ```
+///
+/// Two kinds of values need a function of their own, because PostgreSQL doesn't say what it expects: bytes need
+/// `pg.bytes`, and a list for a `json` or `jsonb` column needs `pg.json_str` or `pg.json_val`. A list of numbers, texts
+/// or `bool` becomes an array here, and an empty list always does.
 pub fn val[V](v: V) -> Param {
     let raw = json.stringify(&v)
+    if raw == "null" {
+        // JSON has no numbers like these, so they would all arrive as NULL.
+        return when f"{[v]}" {
+            "[nan]" { Param.Float(float.nan) }
+            "[inf]" { Param.Float(float.inf) }
+            "[-inf]" { Param.Float(-float.inf) }
+            _ { Param.Null }
+        }
+    }
     let parsed: json.Json = json.parse(&raw) else _ { return Param.Text(raw) }
     return json_to_param(&parsed)
 }
@@ -553,7 +570,7 @@ pub struct Row {
     /// Parses column `idx` as `float`, or returns `none` if missing, `NULL`, or not numeric.
     pub fn get_float(&self, idx: usize) -> float? {
         let s = self.get_str(idx) else { return none }
-        return s.parse_float()
+        return parse_pg_float(s)
     }
 
     /// Parses column `name` as `float`, or returns `none` if missing, `NULL`, or not numeric.
@@ -870,6 +887,15 @@ pub struct QueryResult {
     }
 }
 
+fn parse_pg_float(s: &str) -> float? {
+    return when s {
+        "NaN" { float.nan }
+        "Infinity" { float.inf }
+        "-Infinity" { -float.inf }
+        _ { s.parse_float() }
+    }
+}
+
 fn parse_pg_bool(s: &str) -> bool? {
     return when s {
         "t" | "true" | "TRUE" | "1" { true }
@@ -926,7 +952,12 @@ pub fn encode_pg_text_array(vals: &[str]) -> str {
 
 /// Parses a PostgreSQL 1D array literal such as `{1,NULL,"a,b","NULL","c\"d"}` into `[str?]`.
 pub fn parse_pg_array(text: &str) -> [str?]? {
-    let bs = text.bytes()
+    let mut bs = text.bytes()
+    // One whose first number isn't 1 has its numbers in front: `[0:1]={7,8}`.
+    if text.starts_with("[") {
+        let at = text.find("=") else { return none }
+        bs = bs[at + 1..]
+    }
     if bs.len() < 2 || bs[0] != '{' || bs[bs.len() - 1] != '}' {
         return none
     }

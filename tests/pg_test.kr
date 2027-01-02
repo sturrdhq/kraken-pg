@@ -2159,3 +2159,170 @@ test "live PG: who waits for a place in the pool gets it as soon as it is free, 
     assert(heard.contains("closed"), heard)
     pool.release(again)
 }
+
+test "live PG: the pool gets a place back after a panic, and when nobody calls release" {
+    let cfg = live_config() else { return }
+    let pool = pg.Pool.with_config(cfg, pg.PoolConfig.new(1, 1).with_acquire_timeout(1000))
+    let is_fine = sync.catch_panic(|| {
+        let n = pool.with_conn(|db| {
+            try db.begin()
+            let empty: [int] = []
+            return empty[0]
+        }) else -1
+        assert(n == -1)
+    })
+    assert(!is_fine)
+    assert(pool.stats().active == 0)
+    if true {
+        let conn = pool.acquire() else err {
+            assert(false, err.display())
+            return
+        }
+        assert(pool.stats().active == 1)
+        assert(!conn.is_closed())
+    }
+    assert(pool.stats().active == 0)
+    let n = pool.with_conn(|db| try db.int("SELECT 5", &[])) else err {
+        assert(false, err.display())
+        return
+    }
+    assert(n == 5)
+}
+
+test "live PG: an inner transaction that went on after an error only loses its own part" {
+    let mut db = open_live() else { return }
+    let saved = db.tx(|outer| {
+        let _ = try outer.exec("CREATE TEMP TABLE inner_part (n INT)")
+        let _ = try outer.run("INSERT INTO inner_part VALUES (1)", &[])
+        outer.tx(|inner| {
+            let _ = inner.run("INSERT INTO inner_part VALUES ('x')", &[]) else 0
+        }) else err { assert(err.code == "25P02", err.display()) }
+        let _ = try outer.run("INSERT INTO inner_part VALUES (2)", &[])
+        return try outer.int("SELECT COUNT(*) FROM inner_part", &[])
+    }) else err {
+        assert(false, err.display())
+        return
+    }
+    assert(saved == 2)
+}
+
+test "live PG: a statement of another connection is an error and not another command" {
+    let mut a = open_live() else { return }
+    let mut b = open_live() else { return }
+    let one = a.prepare_auto("SELECT 1") else err {
+        assert(false, err.display())
+        return
+    }
+    let _two = b.prepare_auto("SELECT 2") else err {
+        assert(false, err.display())
+        return
+    }
+    let res = b.query_prepared(&one, &[]) else err {
+        assert(err.code == "26000", err.display())
+        return
+    }
+    assert(false, f"{res.len()}")
+}
+
+test "live PG: COPY in a batch doesn't lose its data in silence" {
+    let mut db = open_live() else { return }
+    let mut batch = pg.Batch.new()
+    batch.query("SELECT 1", &[])
+    batch.query("COPY (SELECT 5) TO STDOUT", &[])
+    batch.query("SELECT 2", &[])
+    let res = db.exec_batch(&batch) else err {
+        assert(err.message.contains("copy_out"), err.display())
+        assert((db.int("SELECT 3", &[]) else -1) == 3)
+        return
+    }
+    assert(false, f"{res.len()}")
+}
+
+fn there_and_back(db: &mut pg.Client, type_name: &str, value: pg.Param) -> str {
+    return db.text(&f"SELECT coalesce(${1}::{type_name}::text, 'NULL')", &[value]) else err {
+        err.code.copy()
+    }
+}
+
+test "live PG: NaN, infinity, and numbers that are too large for an int" {
+    let mut db = open_live() else { return }
+    let missing: float? = none
+    assert(there_and_back(&mut db, "float8", pg.val(float.nan)) == "NaN")
+    assert(there_and_back(&mut db, "float8", pg.val(float.inf)) == "Infinity")
+    assert(there_and_back(&mut db, "float8", pg.val(-float.inf)) == "-Infinity")
+    assert(there_and_back(&mut db, "float8", pg.val(missing)) == "NULL")
+    assert(
+        there_and_back(&mut db, "numeric", pg.val(18446744073709551613u64)) ==
+            "18446744073709551613",
+    )
+    let row = db.one(
+        "SELECT 'NaN'::float8 AS a, 'Infinity'::float4 AS b, '-Infinity'::float8 AS c",
+        &[],
+    ) else err {
+        assert(false, err.display())
+        return
+    }
+    assert((row.float("a") else 0.0).is_nan())
+    assert((row.float("b") else 0.0) == float.inf)
+    assert((row.float("c") else 0.0) == -float.inf)
+}
+
+test "live PG: bytes that are given as a list of numbers are an error in a bytea column" {
+    let mut db = open_live() else { return }
+    let data: [u8] = [123, 7, 255]
+    assert(there_and_back(&mut db, "bytea", pg.val(data.copy())) == "22P02")
+    assert(there_and_back(&mut db, "bytea", pg.bytes(&data)) == "\\x7b07ff")
+    assert(there_and_back(&mut db, "int[]", pg.val([123, -7, 255])) == "{123,-7,255}")
+    assert(there_and_back(&mut db, "int[]", pg.val([5])) == "{5}")
+    assert(there_and_back(&mut db, "bigint[]", pg.val([int.min, 0])) == "{-9223372036854775808,0}")
+    let none_at_all: [int] = []
+    assert(there_and_back(&mut db, "int[]", pg.val(none_at_all)) == "{}")
+}
+
+test "an array whose first number isn't 1" {
+    let values = pg.parse_pg_array("[0:1]={7,NULL}") else {
+        assert(false)
+        return
+    }
+    assert(values.len() == 2 && (values[0] else "") == "7" && values[1].is_none())
+    assert(pg.parse_pg_array("[0:1]").is_none())
+    assert(pg.parse_pg_array("[0:1]=").is_none())
+}
+
+fn message(tag: u8, body: &[u8]) -> [u8] {
+    let mut out: [u8] = []
+    pg.push_framed(&mut out, tag, body)
+    return out
+}
+
+test "a server that is ready before it has let us in is refused" {
+    let cfg = pg.Config
+        .new("127.0.0.1", scripted([message('Z', &['I'])]), "u", "d")
+        .with_ssl(pg.SslMode.Disable)
+    let err = connect_error(&cfg)
+    assert(err.contains("hasn't let us in"), err)
+}
+
+test "what is left from one user of the pool isn't an answer for the next one" {
+    for rest in ["Z\0\0\0\u{5}I", "D\0\0"] {
+        let mut ok = auth_message(0i32, &[])
+        ok.extend(&message('Z', &['I']))
+        let mut done = message('C', "SELECT 0\0".bytes())
+        done.extend(&message('Z', &['I']))
+        done.extend(rest.bytes())
+        let cfg = pg.Config
+            .new("127.0.0.1", scripted([ok, done]), "u", "d")
+            .with_ssl(pg.SslMode.Disable)
+            .with_timeout(300)
+        let pool = pg.Pool.new(cfg, 1)
+        let n = pool.with_conn(|db| try db.exec("SELECT 1 WHERE false")) else err {
+            assert(false, err.display())
+            return
+        }
+        assert(n == 0)
+        assert(pool.idle_count() == 1)
+        // The made-up server takes only one connection, so a new one fails. The old one would have said that all is well.
+        let again = pool.acquire() else _ { continue }
+        assert(false, f"{again.is_closed()}")
+    }
+}
