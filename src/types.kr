@@ -201,7 +201,7 @@ pub fn val[V](v: V) -> Param {
 }
 
 fn json_to_param(j: &json.Json) -> Param {
-    return when j {
+    return when j.kind() {
         Null { Param.Null }
         Bool(b) { Param.Bool(b) }
         Int(n) { Param.Int(n) }
@@ -720,6 +720,8 @@ pub struct Row {
                 value: cell_to_json(self.get_str(i), all.oids[i]),
             ))
         }
+        // `add` can't reserve the room for all columns, and takes up to 60% longer.
+        // lint: allow(old-json)
         return json.Json.Object(members)
     }
 
@@ -786,30 +788,30 @@ fn push_json_cell(out: &mut [u8], cell: &str?, oid: i32) {
 }
 
 fn cell_to_json(cell: &str?, oid: i32) -> json.Json {
-    let s = cell else { return json.Json.Null }
+    let s = cell else { return none }
     if oid == OID_BOOL {
-        if let b = parse_pg_bool(s) { return json.Json.Bool(b) }
+        if let b = parse_pg_bool(s) { return b }
     } else if oid == OID_INT2 || oid == OID_INT4 || oid == OID_INT8 || oid == OID_OID {
-        if let n = s.parse_int() { return json.Json.Int(n) }
+        if let n = s.parse_int() { return n }
     } else if oid == OID_FLOAT4 || oid == OID_FLOAT8 {
-        if let f = s.parse_float() { return json.Json.Num(f) }
+        if let f = s.parse_float() { return f }
     } else if oid == OID_JSON || oid == OID_JSONB {
-        return json.parse(s) else _ { json.Json.Str(s.copy()) }
+        return json.parse(s) else _ { s.copy() }
     } else if oid == OID_INT2_ARRAY || oid == OID_INT4_ARRAY || oid == OID_INT8_ARRAY {
         if let arr = parse_pg_array(s) {
             let mut items: [json.Json] = []
             for el in &arr {
                 if let v = el {
                     if let n = v.parse_int() {
-                        items.push(json.Json.Int(n))
+                        items.push(n)
                     } else {
-                        items.push(json.Json.Str(v.copy()))
+                        items.push(v.copy())
                     }
                 } else {
-                    items.push(json.Json.Null)
+                    items.push(none)
                 }
             }
-            return json.Json.Array(items)
+            return items
         }
     } else if oid == OID_FLOAT4_ARRAY || oid == OID_FLOAT8_ARRAY {
         if let arr = parse_pg_array(s) {
@@ -817,15 +819,15 @@ fn cell_to_json(cell: &str?, oid: i32) -> json.Json {
             for el in &arr {
                 if let v = el {
                     if let n = v.parse_float() {
-                        items.push(json.Json.Num(n))
+                        items.push(n)
                     } else {
-                        items.push(json.Json.Str(v.copy()))
+                        items.push(v.copy())
                     }
                 } else {
-                    items.push(json.Json.Null)
+                    items.push(none)
                 }
             }
-            return json.Json.Array(items)
+            return items
         }
     } else if oid == OID_BOOL_ARRAY {
         if let arr = parse_pg_array(s) {
@@ -833,30 +835,32 @@ fn cell_to_json(cell: &str?, oid: i32) -> json.Json {
             for el in &arr {
                 if let v = el {
                     if let b = parse_pg_bool(v) {
-                        items.push(json.Json.Bool(b))
+                        items.push(b)
                     } else {
-                        items.push(json.Json.Str(v.copy()))
+                        items.push(v.copy())
                     }
                 } else {
-                    items.push(json.Json.Null)
+                    items.push(none)
                 }
             }
-            return json.Json.Array(items)
+            return items
         }
     } else if oid == OID_TEXT_ARRAY || oid == OID_VARCHAR_ARRAY || oid == OID_UUID_ARRAY {
         if let arr = parse_pg_array(s) {
             let mut items: [json.Json] = []
             for el in &arr {
                 if let v = el {
-                    items.push(json.Json.Str(v.copy()))
+                    items.push(v.copy())
                 } else {
-                    items.push(json.Json.Null)
+                    items.push(none)
                 }
             }
-            return json.Json.Array(items)
+            return items
         }
     }
-    return json.Json.Str(s.copy())
+    // A text from the database is a text in the JSON too.
+    // lint: allow(json-of-text)
+    return s.copy()
 }
 
 /// Result of a PostgreSQL query, holding columns, rows, command tag, and affected row count.
