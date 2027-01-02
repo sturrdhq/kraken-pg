@@ -2160,6 +2160,16 @@ test "live PG: who waits for a place in the pool gets it as soon as it is free, 
     pool.release(again)
 }
 
+/// Takes a connection, and doesn't call `release`.
+fn take_one(pool: &pg.Pool) {
+    let conn = pool.acquire() else err {
+        assert(false, err.display())
+        return
+    }
+    assert(pool.stats().active == 1)
+    assert(!conn.is_closed())
+}
+
 test "live PG: the pool gets a place back after a panic, and when nobody calls release" {
     let cfg = live_config() else { return }
     let pool = pg.Pool.with_config(cfg, pg.PoolConfig.new(1, 1).with_acquire_timeout(1000))
@@ -2173,14 +2183,7 @@ test "live PG: the pool gets a place back after a panic, and when nobody calls r
     })
     assert(!is_fine)
     assert(pool.stats().active == 0)
-    if true {
-        let conn = pool.acquire() else err {
-            assert(false, err.display())
-            return
-        }
-        assert(pool.stats().active == 1)
-        assert(!conn.is_closed())
-    }
+    take_one(&pool)
     assert(pool.stats().active == 0)
     let n = pool.with_conn(|db| try db.int("SELECT 5", &[])) else err {
         assert(false, err.display())
