@@ -20,7 +20,7 @@ struct User {
     active: bool
 }
 
-fn main() fails pg.PgError {
+fn main() fails str {
     let mut db = try pg.connect("postgres://postgres:secret@127.0.0.1:5432/mydb")
     let _ = try db.exec("CREATE TABLE IF NOT EXISTS users (id SERIAL PRIMARY KEY, name TEXT NOT NULL, age INT, active BOOL)")
 
